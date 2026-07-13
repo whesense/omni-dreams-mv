@@ -21,6 +21,16 @@ from omnidreams._src.predict2.configs.common.defaults.scheduler import register_
 from omnidreams._src.predict2.configs.common.defaults.tokenizer import register_tokenizer
 from omnidreams._src.predict2.configs.text2world.defaults.callbacks import register_callbacks
 from omnidreams._src.omnidreams.configs.causal_cosmos2.defaults.conditioner import register_conditioner
+from omnidreams._src.omnidreams.configs.causal_cosmos2.defaults.tokenizer import (
+    register_tokenizer as register_tokenizer_hf,
+)
+
+# from omnidreams._src.predict2_multiview.configs.vid2vid.defaults.dataloader import (
+#     register_multiview_dataloader,
+# )
+from omnidreams._src.omnidreams.configs.causal_cosmos2.defaults.dataloader_local import (
+    register_local_multiview_dataloader,
+)
 
 from omnidreams._src.omnidreams.configs.causal_cosmos2_multiview.defaults.model import register_model
 
@@ -76,7 +86,8 @@ def make_config() -> Config:
     c.trainer.callbacks = None
 
     # Call this function to register config groups for advanced overriding. the order follows the default config groups
-    register_multiview_dataloader()
+    # register_multiview_dataloader()
+    register_local_multiview_dataloader()
     register_optimizer()
     register_scheduler()
     register_model()
@@ -85,6 +96,7 @@ def make_config() -> Config:
     register_conditioner()
     register_ema()
     register_tokenizer()
+    register_tokenizer_hf()
     register_checkpoint()
     register_ckpt_type()
     import_all_modules_from_package(

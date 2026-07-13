@@ -19,8 +19,10 @@ from omnidreams._src.omnidreams.datasets.local_multiview import (
 )
 from omnidreams._src.omnidreams.datasets.multiview import AugmentationConfig
 
-# Only the front-wide camera is available locally under data/.
-_LOCAL_VIEWS = {"1view": DEFAULT_CAMERA_VIEW_CONFIGS["1view"]}
+_LOCAL_VIEWS = {
+    "1view": DEFAULT_CAMERA_VIEW_CONFIGS["1view"],
+    "3frontal": DEFAULT_CAMERA_VIEW_CONFIGS["3frontal"],
+}
 
 _RESOLUTIONS = [
     ("480p", (480, 832)),
@@ -32,10 +34,14 @@ _FPS = [
     ("15fps", 2),
     ("30fps", 1),
 ]
+# _FPS = [
+#     ("10fps", 1),
+# ]
 _NUM_FRAMES = [
     ("29frames", 29),
     ("61frames", 61),
     ("93frames", 93),
+    ("189frames", 189),
 ]
 
 
@@ -57,18 +63,26 @@ def register_local_multiview_dataloader(data_root: str = "data", repeat_factor: 
             for num_frames_str, num_frames in _NUM_FRAMES:
                 for views_str, camera_keys in _LOCAL_VIEWS.items():
                     camera_keys_set = set(camera_keys)
-                    video_key_mapping = {k: v for k, v in DEFAULT_VIDEO_KEY_MAPPING.items() if k in camera_keys_set}
+                    # Fall back to a `video_<cam>` key for AV2 cameras that are not
+                    # part of the alpamayo DEFAULT_VIDEO_KEY_MAPPING.
+                    video_key_mapping = {k: DEFAULT_VIDEO_KEY_MAPPING.get(k, f"video_{k}") for k in camera_keys}
                     caption_key_mapping = {k: v for k, v in DEFAULT_CAPTION_KEY_MAPPING.items() if k in camera_keys_set}
                     control_key_mapping = {k: v for k, v in DEFAULT_CONTROL_KEY_MAPPING.items() if k in camera_keys_set}
+                    view_mapping = {k: i for i, k in enumerate(camera_keys)}
                     name = f"video_local_{resolution_str}_{fps_str}_{num_frames_str}_{views_str}"
                     augmentation_config = L(AugmentationConfig)(
                         resolution_hw=resolution_hw,
                         fps_downsample_factor=downsample_factor,
                         num_video_frames=num_frames,
                         camera_keys=camera_keys,
+                        camera_view_mapping=view_mapping,
                         camera_video_key_mapping=video_key_mapping,
                         camera_caption_key_mapping=caption_key_mapping,
                         camera_control_key_mapping=control_key_mapping,
+                        # Caption view-prefixing is off for the local loader; the
+                        # default prefix map lacks the AV2 ring cameras, so setting
+                        # it None avoids the AugmentationConfig validation on them.
+                        camera_prefix_mapping=None,
                     )
                     cs.store(
                         group="data_train",

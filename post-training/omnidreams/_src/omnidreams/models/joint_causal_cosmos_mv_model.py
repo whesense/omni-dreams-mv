@@ -35,8 +35,8 @@ class CausalJointCosmosMVModelConfig(CausalJointCosmosModelConfig):
     min_num_conditional_frames_per_view: int = 0
     max_num_conditional_frames_per_view: int = 2
     train_sample_views_range: tuple[int, int] | None = None
-    condition_locations: ConditionLocationList = field(
-        default_factory=lambda: ConditionLocationList([ConditionLocation.FIRST_RANDOM_N])
+    condition_locations: ConditionLocationList = attrs.field(
+        factory=lambda: ConditionLocationList([ConditionLocation.FIRST_RANDOM_N])
     )
     state_t: int = 0
     view_condition_dropout_max: int = 0
