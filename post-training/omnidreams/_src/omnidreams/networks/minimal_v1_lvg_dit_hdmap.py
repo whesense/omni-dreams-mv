@@ -64,7 +64,11 @@ class MinimalV1LVGDiTHdmapConcat(MiniTrainDIT):
         self._init_additional_patch_embeddings()
 
     def _init_additional_patch_embeddings(self) -> None:
-        if not self.hint_channels:
+        # hasattr guard: MiniTrainDIT.__init__ calls self.init_weights()
+        # before this subclass's __init__ has set self.hint_channels
+        # (assigned after super().__init__() returns) — that first,
+        # premature call must no-op rather than AttributeError.
+        if not getattr(self, "hint_channels", None):
             return
         if self.additional_init_method == "random_init":
             for embed in self.additional_patch_embeddings.values():
