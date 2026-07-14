@@ -25,12 +25,19 @@ from omnidreams._src.predict2_multiview.configs.vid2vid.defaults.conditioner imp
 )
 
 
+# Video-shaped (per-camera, per-frame) hint fields that need the view/time-aware
+# CP rearrange+split treatment in MultiViewConditionCausal.broadcast(), rather than
+# the base class's plain per-field broadcast.
+_VIDEO_SHAPED_HINT_FIELDS = ("control_input_hdmap_bbox", "control_input_static_recon")
+
+
 @dataclass(frozen=True)
 class MultiViewConditionCausal(MultiViewCondition):
     state_t: Optional[int] = None
     view_indices_B_T: Optional[torch.Tensor] = None
     ref_cam_view_idx_sample_position: Optional[torch.Tensor] = None
     control_input_hdmap_bbox: Optional[torch.Tensor] = None
+    control_input_static_recon: Optional[torch.Tensor] = None
 
     def broadcast(
         self, process_group: torch.distributed.ProcessGroup, split: bool = False
@@ -41,7 +48,7 @@ class MultiViewConditionCausal(MultiViewCondition):
         gt_frames_B_C_T_H_W = self.gt_frames
         view_indices_B_T = self.view_indices_B_T
         condition_video_input_mask_B_C_T_H_W = self.condition_video_input_mask_B_C_T_H_W
-        control_input_hdmap_bbox = self.control_input_hdmap_bbox
+        hint_values = {field: getattr(self, field) for field in _VIDEO_SHAPED_HINT_FIELDS}
         assert gt_frames_B_C_T_H_W is not None
         assert view_indices_B_T is not None
         assert condition_video_input_mask_B_C_T_H_W is not None
@@ -88,27 +95,24 @@ class MultiViewConditionCausal(MultiViewCondition):
                         condition_video_input_mask_B_C_V_T_H_W, "B C V T H W -> B C (V T) H W", V=n_views
                     )
                     view_indices_B_T = rearrange(view_indices_B_V_T, "B V T -> B (V T)", V=n_views)
-                    if control_input_hdmap_bbox is not None:
-                        control_input_hdmap_bbox_B_C_V_T_H_W = rearrange(
-                            control_input_hdmap_bbox, "B C (V T) H W -> B C V T H W", V=n_views
-                        )
-                        control_input_hdmap_bbox_B_C_V_T_H_W = broadcast_split_tensor(
-                            control_input_hdmap_bbox_B_C_V_T_H_W, seq_dim=3, process_group=process_group
-                        )
-                        control_input_hdmap_bbox = rearrange(
-                            control_input_hdmap_bbox_B_C_V_T_H_W, "B C V T H W -> B C (V T) H W", V=n_views
-                        )
+                    for field, value in hint_values.items():
+                        if value is None:
+                            continue
+                        value = rearrange(value, "B C (V T) H W -> B C V T H W", V=n_views)
+                        value = broadcast_split_tensor(value, seq_dim=3, process_group=process_group)
+                        hint_values[field] = rearrange(value, "B C V T H W -> B C (V T) H W", V=n_views)
             else:
                 gt_frames_B_C_T_H_W = broadcast(gt_frames_B_C_T_H_W, process_group)
                 condition_video_input_mask_B_C_T_H_W = broadcast(condition_video_input_mask_B_C_T_H_W, process_group)
                 view_indices_B_T = broadcast(view_indices_B_T, process_group)
-                if control_input_hdmap_bbox is not None:
-                    control_input_hdmap_bbox = broadcast(control_input_hdmap_bbox, process_group)
+                for field, value in hint_values.items():
+                    if value is not None:
+                        hint_values[field] = broadcast(value, process_group)
 
         kwargs["gt_frames"] = gt_frames_B_C_T_H_W
         kwargs["condition_video_input_mask_B_C_T_H_W"] = condition_video_input_mask_B_C_T_H_W
         kwargs["view_indices_B_T"] = view_indices_B_T
-        kwargs["control_input_hdmap_bbox"] = control_input_hdmap_bbox
+        kwargs.update(hint_values)
         return type(self)(**kwargs)
 
 
@@ -183,6 +187,17 @@ MultiViewCausalConditionerPerViewDropoutHdmapConfig: LazyDict = L(MultiViewCausa
     ),
 )
 
+# Same as MultiViewCausalConditionerPerViewDropoutHdmapConfig, plus the static_recon hint.
+MultiViewCausalConditionerPerViewDropoutHdmapStaticReconConfig: LazyDict = L(MultiViewCausalConditioner)(
+    **MultiViewCausalConditionerPerViewDropoutHdmapConfig,
+    control_input_static_recon=L(ReMapkey)(
+        input_key="control_input_static_recon",
+        output_key="control_input_static_recon",
+        dropout_rate=0.0,
+        dtype=None,
+    ),
+)
+
 
 def register_conditioner():
     cs = ConfigStore.instance()
@@ -203,4 +218,10 @@ def register_conditioner():
         package="model.config.conditioner",
         name="video_prediction_multiview_causal_conditioner_per_view_dropout_hdmap",
         node=MultiViewCausalConditionerPerViewDropoutHdmapConfig,
+    )
+    cs.store(
+        group="conditioner",
+        package="model.config.conditioner",
+        name="video_prediction_multiview_causal_conditioner_per_view_dropout_hdmap_static_recon",
+        node=MultiViewCausalConditionerPerViewDropoutHdmapStaticReconConfig,
     )

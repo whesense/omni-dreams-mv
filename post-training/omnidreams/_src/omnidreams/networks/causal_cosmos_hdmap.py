@@ -26,54 +26,88 @@ from omnidreams._src.omnidreams.networks.causal_cosmos import (
 
 class CosmosCausalHdmapDiT(CosmosCausalDiT):
     """
-    CosmosCausalDiT with additional hdmap/bbox control input support.
+    CosmosCausalDiT with additional hint-conditioning branch support.
 
-    Adds an additional patch embedding for hdmap/bbox inputs that gets added
-    to the main video embedding.
+    Adds one additional patch embedding per hint modality (e.g. hdmap/bbox,
+    static_recon), keyed by hint name, each summed into the main video
+    embedding independently.
     """
 
     def __init__(
         self,
         *args,
+        hint_channels: dict[str, int] | None = None,
         additional_concat_ch: int = 16,
         additional_init_method: str = "random_init",
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
 
-        self.additional_concat_ch = additional_concat_ch
+        # Back-compat: single-hint callers configure via additional_concat_ch
+        # (keeps existing hdmap-only experiment configs unchanged).
+        if hint_channels is None:
+            hint_channels = {"control_input_hdmap_bbox": additional_concat_ch}
+        self.hint_channels = {k: v for k, v in hint_channels.items() if v}
+        self.additional_concat_ch = additional_concat_ch  # back-compat attr
         self.additional_init_method = additional_init_method
 
-        if self.additional_concat_ch != 0:
-            self.additional_patch_embedding = PatchEmbed(
-                spatial_patch_size=self.patch_spatial,
-                temporal_patch_size=self.patch_temporal,
-                in_channels=additional_concat_ch,
-                out_channels=self.model_channels,
-            )
+        if self.hint_channels:
             assert additional_init_method in ("random_init", "zero_init"), (
                 "only support random_init or zero_init for additional_concat_ch"
             )
-            if additional_init_method == "random_init":
-                self.additional_patch_embedding.init_weights()
-            else:  # zero_init
-                self._zero_init_additional_patch_embedding()
+        self.additional_patch_embeddings = nn.ModuleDict(
+            {
+                hint_key: PatchEmbed(
+                    spatial_patch_size=self.patch_spatial,
+                    temporal_patch_size=self.patch_temporal,
+                    in_channels=ch,
+                    out_channels=self.model_channels,
+                )
+                for hint_key, ch in self.hint_channels.items()
+            }
+        )
+        self._init_additional_patch_embeddings()
 
     def init_weights(self) -> None:
         super().init_weights()
-        if hasattr(self, "additional_concat_ch") and self.additional_concat_ch != 0:
-            if self.additional_init_method == "random_init":
-                self.additional_patch_embedding.init_weights()
-            else:  # zero_init
-                self._zero_init_additional_patch_embedding()
+        self._init_additional_patch_embeddings()
+
+    def _init_additional_patch_embeddings(self) -> None:
+        if not self.hint_channels:
+            return
+        if self.additional_init_method == "random_init":
+            for embed in self.additional_patch_embeddings.values():
+                embed.init_weights()
+        else:  # zero_init
+            self._zero_init_additional_patch_embedding()
 
     def _zero_init_additional_patch_embedding(self) -> None:
-        """Zero initialize the additional patch embedding weights."""
-        for module in self.additional_patch_embedding.modules():
-            if isinstance(module, (nn.Linear, nn.Conv2d, nn.Conv3d)):
-                nn.init.zeros_(module.weight)
-                if module.bias is not None:
-                    nn.init.zeros_(module.bias)
+        """Zero initialize all additional patch embedding branches' weights."""
+        for embed in self.additional_patch_embeddings.values():
+            for module in embed.modules():
+                if isinstance(module, (nn.Linear, nn.Conv2d, nn.Conv3d)):
+                    nn.init.zeros_(module.weight)
+                    if module.bias is not None:
+                        nn.init.zeros_(module.bias)
+
+    def _add_hint_embeddings(
+        self,
+        x_B_T_H_W_D: torch.Tensor,
+        control_input_hdmap_bbox: torch.Tensor | None,
+        control_input_static_recon: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Sum in each configured hint branch's patch embedding."""
+        if not self.hint_channels:
+            return x_B_T_H_W_D
+        hint_values = {
+            "control_input_hdmap_bbox": control_input_hdmap_bbox,
+            "control_input_static_recon": control_input_static_recon,
+        }
+        for hint_key, embed in self.additional_patch_embeddings.items():
+            hint_value = hint_values.get(hint_key)
+            assert hint_value is not None, f"{hint_key} must be provided since hint_channels includes it"
+            x_B_T_H_W_D = x_B_T_H_W_D + embed(hint_value)
+        return x_B_T_H_W_D
 
     def forward(
         self,
@@ -93,6 +127,7 @@ class CosmosCausalHdmapDiT(CosmosCausalDiT):
         num_interleave: int = 0,
         img_context_emb: torch.Tensor | None = None,
         control_input_hdmap_bbox: torch.Tensor | None = None,
+        control_input_static_recon: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor:
         """
@@ -114,6 +149,7 @@ class CosmosCausalHdmapDiT(CosmosCausalDiT):
             num_interleave: Interleave factor for multi-step generation
             img_context_emb: Image context for I2V
             control_input_hdmap_bbox: Hdmap/bbox control input [B, C, T, H, W]
+            control_input_static_recon: static-recon control input [B, C, T, H, W]
         """
         del kwargs
         if data_type == DataType.VIDEO:
@@ -139,6 +175,7 @@ class CosmosCausalHdmapDiT(CosmosCausalDiT):
                 disable_kv_cache=disable_kv_cache,
                 img_context_emb=img_context_emb,
                 control_input_hdmap_bbox=control_input_hdmap_bbox,
+                control_input_static_recon=control_input_static_recon,
             )
         else:
             return self._forward_train(
@@ -151,6 +188,7 @@ class CosmosCausalHdmapDiT(CosmosCausalDiT):
                 num_interleave=num_interleave,
                 img_context_emb=img_context_emb,
                 control_input_hdmap_bbox=control_input_hdmap_bbox,
+                control_input_static_recon=control_input_static_recon,
             )
 
     def _forward_train(
@@ -164,8 +202,9 @@ class CosmosCausalHdmapDiT(CosmosCausalDiT):
         num_interleave: int = 0,
         img_context_emb: torch.Tensor | None = None,
         control_input_hdmap_bbox: torch.Tensor | None = None,
+        control_input_static_recon: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Training forward pass with block-causal attention and hdmap support."""
+        """Training forward pass with block-causal attention and hint-branch support."""
         device = self.x_embedder.proj[1].weight.device
 
         # Construct block-causal mask
@@ -202,14 +241,7 @@ class CosmosCausalHdmapDiT(CosmosCausalDiT):
 
         # Patch embedding
         x_B_T_H_W_D = self.x_embedder(x_B_C_T_H_W)
-
-        # Add hdmap embedding
-        if self.additional_concat_ch != 0:
-            assert control_input_hdmap_bbox is not None, (
-                "control_input_hdmap_bbox must be provided if additional_concat_ch is not 0"
-            )
-            addition_x_B_T_H_W_D = self.additional_patch_embedding(control_input_hdmap_bbox)
-            x_B_T_H_W_D = x_B_T_H_W_D + addition_x_B_T_H_W_D
+        x_B_T_H_W_D = self._add_hint_embeddings(x_B_T_H_W_D, control_input_hdmap_bbox, control_input_static_recon)
 
         video_size = VideoSize(T=x_B_T_H_W_D.shape[1], H=x_B_T_H_W_D.shape[2], W=x_B_T_H_W_D.shape[3])
 
@@ -363,8 +395,9 @@ class CosmosCausalHdmapDiT(CosmosCausalDiT):
         disable_kv_cache: bool = False,
         img_context_emb: torch.Tensor | None = None,
         control_input_hdmap_bbox: torch.Tensor | None = None,
+        control_input_static_recon: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Inference forward pass with KV-caching and hdmap support."""
+        """Inference forward pass with KV-caching and hint-branch support."""
         # Prepare inputs
         if self.concat_padding_mask and padding_mask is not None:
             padding_mask = transforms.functional.resize(
@@ -376,14 +409,7 @@ class CosmosCausalHdmapDiT(CosmosCausalDiT):
 
         # Patch embedding
         x_B_T_H_W_D = self.x_embedder(x_B_C_T_H_W)
-
-        # Add hdmap embedding
-        if self.additional_concat_ch != 0:
-            assert control_input_hdmap_bbox is not None, (
-                "control_input_hdmap_bbox must be provided if additional_concat_ch is not 0"
-            )
-            addition_x_B_T_H_W_D = self.additional_patch_embedding(control_input_hdmap_bbox)
-            x_B_T_H_W_D = x_B_T_H_W_D + addition_x_B_T_H_W_D
+        x_B_T_H_W_D = self._add_hint_embeddings(x_B_T_H_W_D, control_input_hdmap_bbox, control_input_static_recon)
 
         video_size = VideoSize(T=x_B_T_H_W_D.shape[1], H=x_B_T_H_W_D.shape[2], W=x_B_T_H_W_D.shape[3])
 
@@ -546,6 +572,6 @@ class CosmosCausalHdmapDiT(CosmosCausalDiT):
         """Apply FSDP sharding to model components."""
         super().fully_shard(mesh, **fsdp_kwargs)
 
-        # Shard hdmap patch embedding
-        if hasattr(self, "additional_concat_ch") and self.additional_concat_ch != 0:
-            fully_shard(self.additional_patch_embedding, mesh=mesh, reshard_after_forward=True, **fsdp_kwargs)
+        # Shard each hint branch's patch embedding
+        for embed in self.additional_patch_embeddings.values():
+            fully_shard(embed, mesh=mesh, reshard_after_forward=True, **fsdp_kwargs)

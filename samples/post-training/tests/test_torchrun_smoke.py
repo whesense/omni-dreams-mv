@@ -165,6 +165,43 @@ def _prefix() -> list[str]:
                 "dataloader_train.repeat_factor=200",
             ],
         ),
+        (
+            "4",
+            "Experiment 4: Mid-training student-init + static-recon",
+            [
+                f"--config={CONFIG_ROOT}/causal_cosmos2/config.py",
+                "--",
+                "experiment=causal_cosmos2_2B_single_view_chunk2_t24_hdmap_static_recon_vae",
+                "job.name=causal_cosmos2_2B_single_view_chunk2_t24_hdmap_static_recon_vae",
+                "model.config.fsdp_shard_size=8",
+                "model_parallel.context_parallel_size=8",
+                "dataloader_train.repeat_factor=200",
+            ],
+        ),
+        (
+            "5",
+            "Experiment 5: Mid-training teacher + static-recon",
+            [
+                f"--config={CONFIG_ROOT}/causal_cosmos2/config.py",
+                "--",
+                "experiment=teacher_cosmos2_2B_single_view_t24_hdmap_static_recon_vae",
+                "job.name=teacher_cosmos2_2B_single_view_t24_hdmap_static_recon_vae",
+                "model.config.fsdp_shard_size=8",
+                "model_parallel.context_parallel_size=8",
+                "dataloader_train.repeat_factor=200",
+            ],
+        ),
+        (
+            "6",
+            "Experiment 6: Self-forcing distillation + static-recon",
+            [
+                f"--config={CONFIG_ROOT}/self_forcing/config.py",
+                "--",
+                "experiment=cosmos_v2_2b_SF_res720p_fps30_i2v_hdmap_static_recon_chunk2_vae_encode_loc6_release",
+                "job.wandb_mode=disabled",
+                "dataloader_train.repeat_factor=200",
+            ],
+        ),
     ),
 )
 def test_torchrun_smoke_builds_expected_training_command(
@@ -216,8 +253,8 @@ def test_torchrun_smoke_rejects_unsupported_nproc(tmp_path: Path) -> None:
 
 
 def test_torchrun_smoke_rejects_invalid_experiment(tmp_path: Path) -> None:
-    result, log_path, _release_dir = _run_smoke(tmp_path, "4")
+    result, log_path, _release_dir = _run_smoke(tmp_path, "7")
 
     assert result.returncode == 2
-    assert "EXPERIMENT must be 1, 2, or 3 (got: 4)" in result.stderr
+    assert "EXPERIMENT must be 1, 2, 3, 4, 5, or 6 (got: 7)" in result.stderr
     assert not log_path.exists()

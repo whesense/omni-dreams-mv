@@ -19,6 +19,7 @@ class MinimalV1LVGDiTHdmapConcat(MiniTrainDIT):
         self,
         *args,
         timestep_scale: float = 1.0,
+        hint_channels: dict[str, int] | None = None,
         additional_concat_ch: int = None,
         additional_init_method: str = "random_init",
         **kwargs,
@@ -33,38 +34,71 @@ class MinimalV1LVGDiTHdmapConcat(MiniTrainDIT):
 
         super().__init__(*args, **kwargs)
 
-        self.additional_concat_ch = additional_concat_ch
+        # Back-compat: single-hint callers configure via additional_concat_ch
+        # (keeps existing hdmap-only experiment configs unchanged).
+        if hint_channels is None:
+            hint_channels = {"control_input_hdmap_bbox": additional_concat_ch} if additional_concat_ch else {}
+        self.hint_channels = {k: v for k, v in hint_channels.items() if v}
+        self.additional_concat_ch = additional_concat_ch  # back-compat attr
         self.additional_init_method = additional_init_method
-        if self.additional_concat_ch is not None and self.additional_concat_ch != 0:
-            self.additional_patch_embedding = PatchEmbed(
-                spatial_patch_size=self.patch_spatial,
-                temporal_patch_size=self.patch_temporal,
-                in_channels=additional_concat_ch,
-                out_channels=self.model_channels,
-            )
+
+        if self.hint_channels:
             assert additional_init_method in ("random_init", "zero_init"), (
                 "only support random_init or zero_init for additional_concat_ch"
             )
-            if additional_init_method == "random_init":
-                self.additional_patch_embedding.init_weights()
-            else:  # zero_init
-                self._zero_init_additional_patch_embedding()
+        self.additional_patch_embeddings = nn.ModuleDict(
+            {
+                hint_key: PatchEmbed(
+                    spatial_patch_size=self.patch_spatial,
+                    temporal_patch_size=self.patch_temporal,
+                    in_channels=ch,
+                    out_channels=self.model_channels,
+                )
+                for hint_key, ch in self.hint_channels.items()
+            }
+        )
+        self._init_additional_patch_embeddings()
 
     def init_weights(self):
         super().init_weights()
-        if hasattr(self, "additional_concat_ch") and self.additional_concat_ch != 0:
-            if self.additional_init_method == "random_init":
-                self.additional_patch_embedding.init_weights()
-            else:  # zero_init
-                self._zero_init_additional_patch_embedding()
+        self._init_additional_patch_embeddings()
+
+    def _init_additional_patch_embeddings(self) -> None:
+        if not self.hint_channels:
+            return
+        if self.additional_init_method == "random_init":
+            for embed in self.additional_patch_embeddings.values():
+                embed.init_weights()
+        else:  # zero_init
+            self._zero_init_additional_patch_embedding()
 
     def _zero_init_additional_patch_embedding(self) -> None:
-        """Zero initialize the additional patch embedding weights."""
-        for module in self.additional_patch_embedding.modules():
-            if isinstance(module, (nn.Linear, nn.Conv2d, nn.Conv3d)):
-                nn.init.zeros_(module.weight)
-                if module.bias is not None:
-                    nn.init.zeros_(module.bias)
+        """Zero initialize all additional patch embedding branches' weights."""
+        for embed in self.additional_patch_embeddings.values():
+            for module in embed.modules():
+                if isinstance(module, (nn.Linear, nn.Conv2d, nn.Conv3d)):
+                    nn.init.zeros_(module.weight)
+                    if module.bias is not None:
+                        nn.init.zeros_(module.bias)
+
+    def _add_hint_embeddings(
+        self,
+        x_B_T_H_W_D: torch.Tensor,
+        control_input_hdmap_bbox: Optional[torch.Tensor],
+        control_input_static_recon: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        """Sum in each configured hint branch's patch embedding."""
+        if not self.hint_channels:
+            return x_B_T_H_W_D
+        hint_values = {
+            "control_input_hdmap_bbox": control_input_hdmap_bbox,
+            "control_input_static_recon": control_input_static_recon,
+        }
+        for hint_key, embed in self.additional_patch_embeddings.items():
+            hint_value = hint_values.get(hint_key)
+            assert hint_value is not None, f"{hint_key} must be provided since hint_channels includes it"
+            x_B_T_H_W_D = x_B_T_H_W_D + embed(hint_value)
+        return x_B_T_H_W_D
 
     def forward(
         self,
@@ -78,6 +112,7 @@ class MinimalV1LVGDiTHdmapConcat(MiniTrainDIT):
         intermediate_feature_ids: Optional[List[int]] = None,
         img_context_emb: Optional[torch.Tensor] = None,
         control_input_hdmap_bbox: Optional[torch.Tensor] = None,
+        control_input_static_recon: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> torch.Tensor | List[torch.Tensor] | Tuple[torch.Tensor, List[torch.Tensor]]:
         del kwargs
@@ -100,12 +135,7 @@ class MinimalV1LVGDiTHdmapConcat(MiniTrainDIT):
             padding_mask=padding_mask,
         )
 
-        if self.additional_concat_ch != 0:
-            assert control_input_hdmap_bbox is not None, (
-                "control_input_hdmap_bbox must be provided if additional_concat_ch is not 0"
-            )
-            addition_x_B_C_T_H_W = self.additional_patch_embedding(control_input_hdmap_bbox)
-            x_B_T_H_W_D = x_B_T_H_W_D + addition_x_B_C_T_H_W  # let's not touch the data point here
+        x_B_T_H_W_D = self._add_hint_embeddings(x_B_T_H_W_D, control_input_hdmap_bbox, control_input_static_recon)
 
         if self.use_crossattn_projection:
             crossattn_emb = self.crossattn_proj(crossattn_emb)
@@ -182,5 +212,5 @@ class MinimalV1LVGDiTHdmapConcat(MiniTrainDIT):
         if self.extra_image_context_dim is not None:
             fully_shard(self.img_context_proj, mesh=mesh, reshard_after_forward=False, **fsdp_kwargs)
 
-        if hasattr(self, "additional_concat_ch") and self.additional_concat_ch != 0:
-            fully_shard(self.additional_patch_embedding, mesh=mesh, reshard_after_forward=True, **fsdp_kwargs)
+        for embed in self.additional_patch_embeddings.values():
+            fully_shard(embed, mesh=mesh, reshard_after_forward=True, **fsdp_kwargs)

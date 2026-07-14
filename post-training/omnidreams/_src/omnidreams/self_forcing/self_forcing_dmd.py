@@ -405,17 +405,21 @@ class DMDSelfForcingModel(SelfForcingModel):
                     input_timesteps_B_T = timesteps_B_T
 
                 # Broadcast/split conditions based on whether they have temporal dimension
-                # Pull these from conditional_dict (all may be None)
+                # Pull these from conditional_dict (all may be None). preset_hint_keys is only
+                # set on hdmap-style subclasses (e.g. control_input_hdmap_bbox,
+                # control_input_static_recon) and is empty for this base class.
+                hint_keys = getattr(self, "preset_hint_keys", None) or []
+                special_keys = {"gt_frames", "condition_video_input_mask_B_C_T_H_W", "view_indices_B_T", *hint_keys}
                 gt_frames = conditional_dict.get("gt_frames")
                 cond_mask = conditional_dict.get("condition_video_input_mask_B_C_T_H_W")
                 view_indices = conditional_dict.get("view_indices_B_T")
-                control_input_hdmap_bbox = conditional_dict.get("control_input_hdmap_bbox")
+                hint_values = {hint_key: conditional_dict.get(hint_key) for hint_key in hint_keys}
                 state_t = self.config.state_t
 
                 # Start with broadcasting non-special keys
                 input_conditional_dict = {}
                 for k, v in conditional_dict.items():
-                    if k in {"gt_frames", "condition_video_input_mask_B_C_T_H_W", "view_indices_B_T"}:
+                    if k in special_keys:
                         continue
                     if v is None:
                         input_conditional_dict[k] = None
@@ -424,7 +428,7 @@ class DMDSelfForcingModel(SelfForcingModel):
                     else:
                         input_conditional_dict[k] = broadcast(v, cp_group)
 
-                # Now handle the special three keys
+                # Now handle the special keys: gt_frames/cond_mask/view_indices plus any hint tensors
                 if gt_frames is not None and cond_mask is not None and view_indices is not None:
                     _, _, T, _, _ = gt_frames.shape
                     assert T % state_t == 0, f"T must be a multiple of state_t. Got T={T} and state_t={state_t}."
@@ -441,27 +445,24 @@ class DMDSelfForcingModel(SelfForcingModel):
                         gt_frames = rearrange(gt_frames, "B C V T H W -> B C (V T) H W", V=n_views)
                         cond_mask = rearrange(cond_mask, "B C V T H W -> B C (V T) H W", V=n_views)
                         view_indices = rearrange(view_indices, "B V T -> B (V T)", V=n_views)
-                        if control_input_hdmap_bbox is not None:
-                            control_input_hdmap_bbox_B_C_V_T_H_W = rearrange(
-                                control_input_hdmap_bbox, "B C (V T) H W -> B C V T H W", V=n_views
-                            )
-                            control_input_hdmap_bbox_B_C_V_T_H_W = broadcast_split_tensor(
-                                control_input_hdmap_bbox_B_C_V_T_H_W, seq_dim=3, process_group=cp_group
-                            )
-                            control_input_hdmap_bbox = rearrange(
-                                control_input_hdmap_bbox_B_C_V_T_H_W, "B C V T H W -> B C (V T) H W", V=n_views
-                            )
+                        for hint_key, hint_value in hint_values.items():
+                            if hint_value is None:
+                                continue
+                            hint_value = rearrange(hint_value, "B C (V T) H W -> B C V T H W", V=n_views)
+                            hint_value = broadcast_split_tensor(hint_value, seq_dim=3, process_group=cp_group)
+                            hint_values[hint_key] = rearrange(hint_value, "B C V T H W -> B C (V T) H W", V=n_views)
                     else:
                         gt_frames = broadcast(gt_frames, cp_group)
                         cond_mask = broadcast(cond_mask, cp_group)
                         view_indices = broadcast(view_indices, cp_group)
-                        if control_input_hdmap_bbox is not None:
-                            control_input_hdmap_bbox = broadcast(control_input_hdmap_bbox, cp_group)
+                        for hint_key, hint_value in hint_values.items():
+                            if hint_value is not None:
+                                hint_values[hint_key] = broadcast(hint_value, cp_group)
 
                 input_conditional_dict["gt_frames"] = gt_frames
                 input_conditional_dict["condition_video_input_mask_B_C_T_H_W"] = cond_mask
                 input_conditional_dict["view_indices_B_T"] = view_indices
-                input_conditional_dict["control_input_hdmap_bbox"] = control_input_hdmap_bbox
+                input_conditional_dict.update(hint_values)
             else:
                 input_xt_B_C_T_H_W, input_conditional_dict, input_timesteps_B_T = (
                     xt_B_C_T_H_W,

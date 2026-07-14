@@ -220,10 +220,10 @@ class CausalJointCosmosModelHdmap(CausalJointCosmosModel):
                     )
                 if hasattr(condition, "view_indices_B_T") and condition.view_indices_B_T is not None:
                     new_condition_dict["view_indices_B_T"] = condition.view_indices_B_T[:, start_frame:end_frame]
-                if hasattr(condition, "control_input_hdmap_bbox") and condition.control_input_hdmap_bbox is not None:
-                    new_condition_dict["control_input_hdmap_bbox"] = condition.control_input_hdmap_bbox[
-                        :, :, start_frame:end_frame, :, :
-                    ]
+                for hint_key in self.preset_hint_keys:
+                    hint_value = getattr(condition, hint_key, None)
+                    if hint_value is not None:
+                        new_condition_dict[hint_key] = hint_value[:, :, start_frame:end_frame, :, :]
                 new_condition = type(condition)(**new_condition_dict)
 
                 # Slice uncondition tensors along T dimension (if needed for CFG)
@@ -238,13 +238,10 @@ class CausalJointCosmosModelHdmap(CausalJointCosmosModel):
                         new_uncondition_dict["view_indices_B_T"] = uncondition.view_indices_B_T[
                             :, start_frame:end_frame
                         ]
-                    if (
-                        hasattr(uncondition, "control_input_hdmap_bbox")
-                        and uncondition.control_input_hdmap_bbox is not None
-                    ):
-                        new_uncondition_dict["control_input_hdmap_bbox"] = uncondition.control_input_hdmap_bbox[
-                            :, :, start_frame:end_frame, :, :
-                        ]
+                    for hint_key in self.preset_hint_keys:
+                        hint_value = getattr(uncondition, hint_key, None)
+                        if hint_value is not None:
+                            new_uncondition_dict[hint_key] = hint_value[:, :, start_frame:end_frame, :, :]
                     new_uncondition = type(uncondition)(**new_uncondition_dict)
 
             cond_v = self.denoise(

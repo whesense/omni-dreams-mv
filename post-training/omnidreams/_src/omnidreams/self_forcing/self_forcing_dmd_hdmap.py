@@ -181,10 +181,9 @@ class DMDSelfForcingModelHDMap(DMDSelfForcingModel):
                         :, start_frame:end_frame
                     ]
 
-                if new_condition_dict["control_input_hdmap_bbox"] is not None:
-                    new_condition_dict["control_input_hdmap_bbox"] = new_condition_dict["control_input_hdmap_bbox"][
-                        :, :, start_frame:end_frame, :, :
-                    ]
+                for hint_key in self.preset_hint_keys:
+                    if new_condition_dict[hint_key] is not None:
+                        new_condition_dict[hint_key] = new_condition_dict[hint_key][:, :, start_frame:end_frame, :, :]
 
             _, denoised_pred = self.generator(
                 noisy_image_or_video=noise_x.permute(0, 2, 1, 3, 4),

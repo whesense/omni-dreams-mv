@@ -17,7 +17,17 @@
 # Primary launcher: torchrun on a single compute node. Defaults to 8 GPUs.
 #
 # Usage (from the repo root):
-#   bash samples/post-training/torchrun_smoke.sh <1|2|3> [hydra-overrides...]
+#   bash samples/post-training/torchrun_smoke.sh <1|2|3|4|5|6> [hydra-overrides...]
+#
+# 1/2/3 are the plain-hdmap release experiments (student-init / teacher /
+# self-forcing). 4/5/6 are their static-recon counterparts (student-init /
+# teacher / self-forcing with a second additive control_input_static_recon
+# hint branch) — these require `data/static_recon/<camera_key>/<uuid>.mp4` to
+# be staged alongside `data/{video,hdmap,caption}` and a dataset root passed
+# via `dataloader_train.data_root=/abs/path`. Experiment 6 also requires you
+# to override `model.config.net_ckpt` / `net_real_score_ckpt` /
+# `net_fake_score_ckpt` with your own trained experiment 4/5 checkpoint paths
+# (the release config ships TODO placeholders, not real ones).
 #
 # The supported minimum is NPROC=8. Trailing positional args are forwarded
 # verbatim to scripts.train, so you can override Hydra keys without editing
@@ -163,8 +173,41 @@ case "$EXPERIMENT" in
          job.wandb_mode=disabled \
          "$REPEAT" "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}"
     ;;
+  4)
+    echo "=== Experiment 4: Mid-training student-init + static-recon (L2a) ==="
+    run_torchrun \
+      --config=omnidreams/_src/omnidreams/configs/causal_cosmos2/config.py \
+      -- experiment=causal_cosmos2_2B_single_view_chunk2_t24_hdmap_static_recon_vae \
+         job.name=causal_cosmos2_2B_single_view_chunk2_t24_hdmap_static_recon_vae \
+         model.config.fsdp_shard_size=8 \
+         model_parallel.context_parallel_size=8 \
+         "$REPEAT" "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}"
+    ;;
+  5)
+    echo "=== Experiment 5: Mid-training teacher + static-recon (L1b) ==="
+    run_torchrun \
+      --config=omnidreams/_src/omnidreams/configs/causal_cosmos2/config.py \
+      -- experiment=teacher_cosmos2_2B_single_view_t24_hdmap_static_recon_vae \
+         job.name=teacher_cosmos2_2B_single_view_t24_hdmap_static_recon_vae \
+         model.config.fsdp_shard_size=8 \
+         model_parallel.context_parallel_size=8 \
+         "$REPEAT" "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}"
+    ;;
+  6)
+    echo "=== Experiment 6: Self-forcing distillation + static-recon (L0) ==="
+    echo "NOTE: net_ckpt/net_real_score_ckpt/net_fake_score_ckpt are placeholders in the" >&2
+    echo "release config — pass your own trained EXPERIMENT=4/5 checkpoint paths, e.g.:" >&2
+    echo "  model.config.net_ckpt=/path/to/e4/checkpoint \\" >&2
+    echo "  model.config.net_real_score_ckpt=/path/to/e5/checkpoint \\" >&2
+    echo "  model.config.net_fake_score_ckpt=/path/to/e5/checkpoint" >&2
+    run_torchrun \
+      --config=omnidreams/_src/omnidreams/configs/self_forcing/config.py \
+      -- experiment=cosmos_v2_2b_SF_res720p_fps30_i2v_hdmap_static_recon_chunk2_vae_encode_loc6_release \
+         job.wandb_mode=disabled \
+         "$REPEAT" "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}"
+    ;;
   *)
-    echo "ERROR: EXPERIMENT must be 1, 2, or 3 (got: $EXPERIMENT)" >&2
+    echo "ERROR: EXPERIMENT must be 1, 2, 3, 4, 5, or 6 (got: $EXPERIMENT)" >&2
     exit 2
     ;;
 esac
