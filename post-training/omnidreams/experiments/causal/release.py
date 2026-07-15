@@ -354,7 +354,12 @@ COSMOS2_2B_DF_HDMAP_STATIC_RECON_VAE_CHUNK2: LazyDict = LazyDict(
             )
         ),
         model_parallel=dict(
-            context_parallel_size=4,
+            # 8 (not the release-default 4) so this divides world size cleanly
+            # at every documented launch shape (8/16/32/64 GPUs) and matches
+            # the recommended FSDP x CP matrix in
+            # skills/run-post-training-sample/SKILL.md — CP=4 would give
+            # DP=8 instead of the recommended DP=4 at 32 GPUs (4 nodes).
+            context_parallel_size=8,
         ),
         checkpoint=dict(
             save_iter=10,
