@@ -380,10 +380,11 @@ COSMOS2_2B_DF_HDMAP_STATIC_RECON_VAE_CHUNK2: LazyDict = LazyDict(
         ),
         dataloader_train=dict(
             augmentation_config=dict(
-                # Portrait (vertical) source dataset: RGB/hdmap ~1848x1550,
-                # static_recon ~512x433 (both H>W, aspect ~1.19) — resolution_hw
-                # swapped to match, instead of the landscape default.
-                resolution_hw=(1040, 864),
+                # Portrait (vertical) source: AV2 front ring camera is mounted
+                # rotated, native ~1550x2048 (H>W); resolution_hw target here
+                # must stay divisible by 16 (VAE /8 then patch size 2) —
+                # 1280x976 is the nearest such target to that native aspect.
+                resolution_hw=(1280, 976),
                 num_video_frames=93,
                 camera_keys=[
                     "camera_front_wide_120fov",
@@ -405,7 +406,7 @@ COSMOS2_2B_DF_HDMAP_STATIC_RECON_VAE_CHUNK2: LazyDict = LazyDict(
         # trainer.run_validation is turned on.
         dataloader_val=dict(
             augmentation_config=dict(
-                resolution_hw=(1040, 864),
+                resolution_hw=(1280, 976),
                 camera_static_recon_key_mapping={
                     "camera_front_wide_120fov": DEFAULT_STATIC_RECON_KEY_MAPPING["camera_front_wide_120fov"],
                 },
@@ -526,10 +527,11 @@ TEACHER_COSMOS2_2B_HDMAP_STATIC_RECON_VAE: LazyDict = LazyDict(
         ),
         dataloader_train=dict(
             augmentation_config=dict(
-                # Portrait (vertical) source dataset: RGB/hdmap ~1848x1550,
-                # static_recon ~512x433 (both H>W, aspect ~1.19) — resolution_hw
-                # swapped to match, instead of the landscape default.
-                resolution_hw=(1040, 864),
+                # Portrait (vertical) source: AV2 front ring camera is mounted
+                # rotated, native ~1550x2048 (H>W); resolution_hw target here
+                # must stay divisible by 16 (VAE /8 then patch size 2) —
+                # 1280x976 is the nearest such target to that native aspect.
+                resolution_hw=(1280, 976),
                 num_video_frames=93,
                 camera_keys=[
                     "camera_front_wide_120fov",
@@ -550,7 +552,7 @@ TEACHER_COSMOS2_2B_HDMAP_STATIC_RECON_VAE: LazyDict = LazyDict(
         # first validation pass.
         dataloader_val=dict(
             augmentation_config=dict(
-                resolution_hw=(1040, 864),
+                resolution_hw=(1280, 976),
                 camera_static_recon_key_mapping={
                     "camera_front_wide_120fov": DEFAULT_STATIC_RECON_KEY_MAPPING["camera_front_wide_120fov"],
                 },
