@@ -501,29 +501,68 @@ class CausalJointCosmosModel(Text2WorldModelRectifiedFlow):
         # Sample noise and timesteps
         epsilon_B_C_T_H_W = torch.randn(x0_B_C_T_H_W.size(), **self.flow_matching_kwargs)
         batch_size = x0_B_C_T_H_W.size()[0]
-        t_B = self.rectified_flow.sample_train_time(batch_size).to(**self.flow_matching_kwargs)
-        t_B_1 = rearrange(t_B, "b -> b 1")
+        num_frames = x0_B_C_T_H_W.size()[2]
 
-        # Handle model parallelism
-        x0_B_C_T_H_W, condition, epsilon_B_C_T_H_W, t_B_1 = self.broadcast_split_for_model_parallelsim(
-            x0_B_C_T_H_W, condition, epsilon_B_C_T_H_W, t_B_1
-        )
+        # Branch on noise_scheme like training_step does. The causal network
+        # (causal_cosmos_hdmap.py _forward_train) builds its timestep
+        # embedding via repeat_interleave(t_emb_B_T_D, frame_seqlen, dim=1),
+        # so it needs a per-frame timestep tensor of shape [B, num_frames]
+        # whenever noise_scheme="diffusion_forcing"/"teacher_forcing" — the
+        # single global timestep ([B, 1]) below only matches what
+        # "consistent_noise" training uses. Passing the single-timestep
+        # shape unconditionally (as this method used to) collapses the
+        # embedding's frame dimension to 1, which only agrees with x's real
+        # T once CP-split by coincidence of arithmetic, and otherwise raises
+        # a shape mismatch inside the DiT blocks' AdaLN modulation.
+        if self.noise_scheme == "consistent_noise":
+            t_B = self.rectified_flow.sample_train_time(batch_size).to(**self.flow_matching_kwargs)
+            t_B_1 = rearrange(t_B, "b -> b 1")
 
-        timesteps = self.rectified_flow.get_discrete_timestamp(t_B_1, self.flow_matching_kwargs)
-        sigmas = self.rectified_flow.get_sigmas(timesteps, self.flow_matching_kwargs)
+            x0_B_C_T_H_W, condition, epsilon_B_C_T_H_W, t_B_1 = self.broadcast_split_for_model_parallelsim(
+                x0_B_C_T_H_W, condition, epsilon_B_C_T_H_W, t_B_1
+            )
 
-        # Get interpolated state and target velocity
-        xt_B_C_T_H_W, vt_B_C_T_H_W = self.rectified_flow.get_interpolation(epsilon_B_C_T_H_W, x0_B_C_T_H_W, sigmas)
+            timesteps = self.rectified_flow.get_discrete_timestamp(t_B_1, self.flow_matching_kwargs)
+            sigmas = self.rectified_flow.get_sigmas(timesteps, self.flow_matching_kwargs)
 
-        # Forward pass through network
-        vt_pred_B_C_T_H_W = self.denoise(xt_B_C_T_H_W, timesteps, condition, noise=epsilon_B_C_T_H_W)
+            xt_B_C_T_H_W, vt_B_C_T_H_W = self.rectified_flow.get_interpolation(
+                epsilon_B_C_T_H_W, x0_B_C_T_H_W, sigmas
+            )
 
-        # Compute loss (same as training consistent_noise path)
-        time_weights_B = self.rectified_flow.train_time_weight(timesteps, self.flow_matching_kwargs)
-        per_instance_loss = torch.mean(
-            (vt_pred_B_C_T_H_W - vt_B_C_T_H_W) ** 2, dim=list(range(1, vt_pred_B_C_T_H_W.dim()))
-        )
-        loss = torch.mean(time_weights_B * per_instance_loss)
+            vt_pred_B_C_T_H_W = self.denoise(xt_B_C_T_H_W, timesteps, condition, noise=epsilon_B_C_T_H_W)
+
+            time_weights_B = self.rectified_flow.train_time_weight(timesteps, self.flow_matching_kwargs)
+            per_instance_loss = torch.mean(
+                (vt_pred_B_C_T_H_W - vt_B_C_T_H_W) ** 2, dim=list(range(1, vt_pred_B_C_T_H_W.dim()))
+            )
+            loss = torch.mean(time_weights_B * per_instance_loss)
+        elif self.noise_scheme == "diffusion_forcing":
+            t_B_T = self.sample_train_time(batch_size, num_frames, x0_B_C_T_H_W.shape)
+
+            x0_B_C_T_H_W, condition, epsilon_B_C_T_H_W, t_B_T = self.broadcast_split_for_model_parallelsim(
+                x0_B_C_T_H_W, condition, epsilon_B_C_T_H_W, t_B_T
+            )
+            if not self.config.split_cp_in_model:
+                assert t_B_T.shape[1] == num_frames, "t_B_T shape should be the same as before broadcast"
+
+            timesteps_B_T = self.rectified_flow.get_discrete_timestamp(t_B_T, self.flow_matching_kwargs)
+            sigmas_B_T = self.rectified_flow.get_sigmas(
+                timesteps_B_T.reshape(-1, 1),
+                self.flow_matching_kwargs,
+            ).reshape(batch_size, -1)
+            xt_B_C_T_H_W, vt_B_C_T_H_W = self.rectified_flow.get_interpolation_multiple_timesteps(
+                epsilon_B_C_T_H_W, x0_B_C_T_H_W, sigmas_B_T
+            )
+
+            vt_pred_B_C_T_H_W = self.denoise(xt_B_C_T_H_W, timesteps_B_T, condition, noise=epsilon_B_C_T_H_W)
+
+            time_weights_B_T = self.rectified_flow.train_time_weight(
+                timesteps_B_T.reshape(-1, 1), self.flow_matching_kwargs
+            ).reshape(batch_size, -1)
+            per_instance_loss = torch.mean((vt_pred_B_C_T_H_W - vt_B_C_T_H_W) ** 2, dim=[1, 3, 4])
+            loss = torch.mean(time_weights_B_T * per_instance_loss)
+        else:
+            raise NotImplementedError(f"validation_step not implemented for noise_scheme: {self.noise_scheme}")
 
         output_batch = {
             "val_flow_loss": loss.detach(),
