@@ -29,6 +29,13 @@
 # `net_fake_score_ckpt` with your own trained experiment 4/5 checkpoint paths
 # (the release config ships TODO placeholders, not real ones).
 #
+# Experiment 4 additionally bakes in a small-dataset tuning (max_iter/
+# cycle_lengths/save_iter/repeat_factor scaled down from the release
+# defaults, static-recon dropout_rate=0.2, and validation enabled with a
+# dataloader_val fix — see the comment on case "4" below) meant for
+# few-hundred-scene fine-tunes; override any of those Hydra keys on the
+# command line if you're running against a larger dataset.
+#
 # The supported minimum is NPROC=8. Trailing positional args are forwarded
 # verbatim to scripts.train, so you can override Hydra keys without editing
 # this file.
@@ -175,13 +182,39 @@ case "$EXPERIMENT" in
     ;;
   4)
     echo "=== Experiment 4: Mid-training student-init + static-recon (L2a) ==="
+    # Small-dataset tuning (release defaults assume a much larger corpus than
+    # a few hundred scenes — see the plan discussion this launcher line
+    # implements): max_iter/cycle_lengths cut way down from 150k/400k so the
+    # cosine LR schedule actually completes, save_iter raised off the 10-iter
+    # smoke default, repeat_factor shrunk so the sampler completes (and
+    # reshuffles) multiple full passes instead of never wrapping. dropout_rate
+    # on the static-recon hint is raised off 0.0 so the model also learns a
+    # usable unconditioned mode (mirrors the existing text dropout_rate=0.2).
+    # Validation is enabled (off by default for this experiment, unlike the
+    # teacher/E5 recipe). dataloader_val's augmentation_config
+    # (resolution_hw/camera_static_recon_key_mapping) is fixed at the source
+    # in COSMOS2_2B_DF_HDMAP_STATIC_RECON_VAE_CHUNK2
+    # (post-training/omnidreams/experiments/causal/release.py) — it used to
+    # only override dataloader_train, leaving the held-out split at the
+    # wrong (landscape) resolution and without control_input_static_recon in
+    # the batch, which tripped a shape/assert error the moment validation
+    # ran.
     run_torchrun \
       --config=omnidreams/_src/omnidreams/configs/causal_cosmos2/config.py \
       -- experiment=causal_cosmos2_2B_single_view_chunk2_t24_hdmap_static_recon_vae \
          job.name=causal_cosmos2_2B_single_view_chunk2_t24_hdmap_static_recon_vae \
          model.config.fsdp_shard_size=8 \
          model_parallel.context_parallel_size=8 \
-         "$REPEAT" "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}"
+         dataloader_train.repeat_factor=30 \
+         model.config.conditioner.control_input_static_recon.dropout_rate=0.2 \
+         trainer.max_iter=8000 \
+         "scheduler.cycle_lengths=[8000]" \
+         checkpoint.save_iter=250 \
+         trainer.run_validation=true \
+         trainer.run_validation_on_start=true \
+         trainer.validation_iter=250 \
+         trainer.max_val_iter=50 \
+         "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}"
     ;;
   5)
     echo "=== Experiment 5: Mid-training teacher + static-recon (L1b) ==="

@@ -388,6 +388,24 @@ COSMOS2_2B_DF_HDMAP_STATIC_RECON_VAE_CHUNK2: LazyDict = LazyDict(
                 },
             ),
         ),
+        # Mirrors dataloader_train's augmentation_config overrides above.
+        # register_local_multiview_dataloader() registers one shared
+        # augmentation_config per resolution/fps/frames name under both
+        # data_train and data_val, but only dataloader_train gets overridden
+        # here — without this dataloader_val block, validation batches fall
+        # back to the landscape resolution default and never get
+        # control_input_static_recon at all (camera_static_recon_key_mapping
+        # stays None), which trips the `hint_key in data_batch` assert in
+        # CausalJointCosmosModelHdmap.get_data_and_condition the moment
+        # trainer.run_validation is turned on.
+        dataloader_val=dict(
+            augmentation_config=dict(
+                resolution_hw=(1040, 864),
+                camera_static_recon_key_mapping={
+                    "camera_front_wide_120fov": DEFAULT_STATIC_RECON_KEY_MAPPING["camera_front_wide_120fov"],
+                },
+            ),
+        ),
         upload_reproducible_setup=False,
     ),
     flags={"allow_objects": True},
@@ -511,6 +529,23 @@ TEACHER_COSMOS2_2B_HDMAP_STATIC_RECON_VAE: LazyDict = LazyDict(
                 camera_keys=[
                     "camera_front_wide_120fov",
                 ],
+                camera_static_recon_key_mapping={
+                    "camera_front_wide_120fov": DEFAULT_STATIC_RECON_KEY_MAPPING["camera_front_wide_120fov"],
+                },
+            ),
+        ),
+        # Mirrors dataloader_train's augmentation_config overrides above —
+        # required here (unlike the plain-hdmap TEACHER_COSMOS2_2B_HDMAP_VAE)
+        # because trainer.run_validation=True is already on by default for
+        # this experiment (see trainer= below). Without this block,
+        # dataloader_val falls back to the landscape resolution default and
+        # never gets control_input_static_recon (camera_static_recon_key_mapping
+        # stays None), which trips the `hint_key in data_batch` assert in
+        # CausalJointCosmosModelHdmap.get_data_and_condition on the very
+        # first validation pass.
+        dataloader_val=dict(
+            augmentation_config=dict(
+                resolution_hw=(1040, 864),
                 camera_static_recon_key_mapping={
                     "camera_front_wide_120fov": DEFAULT_STATIC_RECON_KEY_MAPPING["camera_front_wide_120fov"],
                 },
