@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import os
+
 from hydra.core.config_store import ConfigStore
 from omnidreams.checkpoints_omnidreams import register_checkpoints
 
@@ -8,6 +10,8 @@ register_checkpoints()
 
 
 from omnidreams._src.imaginaire.lazy_config import LazyDict
+from omnidreams._src.imaginaire.lazy_config import LazyCall as L
+from omnidreams._src.omnidreams.callbacks.tensorboard_logger import TensorBoardLogger
 
 # Cosmos-Predict2.5-2B base (pre-trained, rectified-flow T2V). Registered in
 # `cosmos_oss.checkpoints_predict2`; `download_checkpoint(uri)` resolves this s3
@@ -20,10 +24,22 @@ S3_URI_COSMOS_PREDICT25_2B_BASE = (
     "checkpoints/iter_000023000/model"
 )
 
-PATH_STAGE_1A_CHECKPOINT = "path to stage-1a checkpoint iter dir>/model"
-PATH_STAGE_1B_CHECKPOINT = "path to stage-1b checkpoint iter dir>/model"
-PATH_STAGE_1C_93F_CHECKPOINT = "path to stage-1c 93-frame checkpoint iter dir>/model"
+S3_URI_COSMOS_PREDICT25_2B_MV = (
+    "s3://bucket/cosmos_predict2_multiview/cosmos2_mv/"
+    "buttercup_predict2p5_2b_7views_res720p_fps30_t8_joint_"
+    "alpamayo1capviewprefix_allcapsviewprefix_29frames_nofps_"
+    "uniform_dropoutt0-0/checkpoints/iter_000012000/model"
+)
 
+
+def _stage_checkpoint(env_var: str) -> str:
+    return os.environ.get(env_var, "")
+
+
+PATH_STAGE_1A_CHECKPOINT = _stage_checkpoint("MV_CKPT_STAGE_1A")
+PATH_STAGE_1B_CHECKPOINT = _stage_checkpoint("MV_CKPT_STAGE_1B")
+PATH_STAGE_1C_93F_CHECKPOINT = _stage_checkpoint("MV_CKPT_STAGE_1C_93F")
+PATH_STAGE_2A_PHASEA_CHECKPOINT = _stage_checkpoint("MV_CKPT_STAGE_2A_PHASEA")
 
 
 # Stage 1a — multi-view adaptation, view-embedding phase
@@ -122,6 +138,7 @@ STAGE_1A_MV_VIEW_EMB: LazyDict = LazyDict(
             callbacks=dict(
                 grad_clip=dict(clip_norm=0.1),
                 iter_speed=dict(hit_thres=100),
+                tensorboard=L(TensorBoardLogger)(every_n=10),
             ),
             run_validation=True,
             run_validation_on_start=True,
@@ -229,6 +246,7 @@ STAGE_1B_MV_CROSSVIEW: LazyDict = LazyDict(
             callbacks=dict(
                 grad_clip=dict(clip_norm=0.1),
                 iter_speed=dict(hit_thres=100),
+                tensorboard=L(TensorBoardLogger)(every_n=10),
             ),
             run_validation=True,
             run_validation_on_start=True,
@@ -342,6 +360,7 @@ def _stage_1c_hdmap(name: str, num_video_frames: str, state_t: int, load_path: s
                 callbacks=dict(
                     grad_clip=dict(clip_norm=0.1),
                     iter_speed=dict(hit_thres=100),
+                    tensorboard=L(TensorBoardLogger)(every_n=10),
                 ),
                 run_validation=True,
                 run_validation_on_start=True,
@@ -370,12 +389,158 @@ STAGE_1C_MV_HDMAP_189F: LazyDict = _stage_1c_hdmap(
     load_path=PATH_STAGE_1C_93F_CHECKPOINT,
 )
 
+# Phase 2 variant for AV2: the exported clips are 155-158 frames, too short for the
+# paper's 189-frame window. 153 is the longest window that fits every clip and keeps
+# state_t integral ((153-1)/4 + 1 = 39).
+STAGE_1C_MV_HDMAP_153F: LazyDict = _stage_1c_hdmap(
+    name="mv_1c_hdmap_teacher_cosmos2_2B_3frontal_153f",
+    num_video_frames="153frames",
+    state_t=39,
+    load_path=PATH_STAGE_1C_93F_CHECKPOINT,
+)
+
+
+# Stage 2a — mid-training for autoregressive generation (causal student-init).
+def _stage_2a_causal(name: str, hdmap: bool, load_path: str) -> LazyDict:
+    model_config = dict(
+        # Block-autoregressive causal student: chunk-2.
+        num_frame_per_block=2,
+        max_latent_frames_per_gpu=24,
+        state_t=24,
+        fsdp_shard_size=8,
+        shift=5,
+        use_dynamic_shift=False,
+        train_time_weight="uniform",
+        # Broadcast-only CP for the causal student (matches SV student).
+        split_cp_in_model=False,
+        # Diffusion Forcing: independent per-frame diffusion times.
+        noise_scheme="diffusion_forcing",
+        min_num_conditional_frames_per_view=0,
+        max_num_conditional_frames_per_view=2,
+        denoise_replace_gt_frames=True,
+        ema=dict(enabled=False),
+        net=dict(
+            state_t=24,
+            rope_enable_fps_modulation=False,
+            rope_h_extrapolation_ratio=3.0,
+            rope_w_extrapolation_ratio=3.0,
+            rope_t_extrapolation_ratio=1.0,
+            timestep_scale=0.001,
+        ),
+        conditioner=dict(
+            text=dict(
+                dropout_rate=0.2,
+                use_empty_string=False,
+            ),
+        ),
+        text_encoder_class="reason1p1_7B",
+        text_encoder_config=dict(
+            embedding_concat_strategy="full_concat",
+            compute_online=True,
+            ckpt_path="s3://bucket/cosmos_reasoning1/pretrained/Qwen_tokenizer/Qwen/Qwen2.5-VL-7B-Instruct",
+        ),
+    )
+    if hdmap:
+        model_config["hdmap_process_method"] = "vae_encoding"
+        model_config["hdmap_selection_mode"] = "all"
+
+    model_group = "fsdp_hdmap" if hdmap else "fsdp"
+    net_name = "causal_crossview_cosmos_hdmap_3frontal" if hdmap else "causal_crossview_cosmos_3frontal"
+    conditioner_name = (
+        "video_prediction_multiview_causal_conditioner_per_view_dropout_hdmap"
+        if hdmap
+        else "video_prediction_multiview_causal_conditioner_per_view_dropout"
+    )
+
+    return LazyDict(
+        dict(
+            defaults=[
+                {"override /data_train": "video_local_720p_30fps_93frames_3frontal"},
+                {"override /data_val": "video_local_720p_30fps_93frames_3frontal"},
+                {"override /model": model_group},
+                {"override /net": net_name},
+                {"override /conditioner": conditioner_name},
+                {"override /ckpt_type": "dcp"},
+                {"override /optimizer": "adamw"},
+                {
+                    "override /callbacks": [
+                        "basic",
+                        "wandb",
+                        "cluster_speed",
+                    ]
+                },
+                {"override /checkpoint": "s3"},
+                {"override /tokenizer": "wan2pt1_tokenizer_hf"},
+                "_self_",
+            ],
+            job=dict(
+                group="omnidreams_mv",
+                name=name,
+                wandb_mode="disabled",
+            ),
+            optimizer=dict(
+                lr=3e-5,
+                weight_decay=1e-3,
+            ),
+            scheduler=dict(
+                f_max=[0.99],
+                f_min=[0.4],
+                warm_up_steps=[100],
+                cycle_lengths=[400_000],
+            ),
+            model=dict(config=model_config),
+            model_parallel=dict(
+                context_parallel_size=4,
+            ),
+            checkpoint=dict(
+                save_iter=1000,
+                save_to_object_store=dict(enabled=False),
+                load_from_object_store=dict(enabled=False),
+                load_path=load_path,
+                load_training_state=False,
+                strict_resume=False,
+            ),
+            trainer=dict(
+                max_iter=150_000,
+                logging_iter=10,
+                callbacks=dict(
+                    grad_clip=dict(clip_norm=0.1),
+                    iter_speed=dict(hit_thres=100),
+                ),
+                run_validation=True,
+                run_validation_on_start=True,
+                validation_iter=100,
+                max_val_iter=50,
+            ),
+            upload_reproducible_setup=False,
+        ),
+        flags={"allow_objects": True},
+    )
+
+
+# Phase A: causal DF, no world-scenario control, resume from bidirectional 1b.
+STAGE_2A_CAUSAL_DF: LazyDict = _stage_2a_causal(
+    name="mv_2a_causal_df_chunk2_cosmos2_2B_3frontal",
+    hdmap=False,
+    load_path=PATH_STAGE_1B_CHECKPOINT,
+)
+
+# Phase B: add HD-map control branch, continue DF, resume from phase A.
+STAGE_2A_CAUSAL_DF_HDMAP: LazyDict = _stage_2a_causal(
+    name="mv_2a_causal_df_chunk2_hdmap_cosmos2_2B_3frontal",
+    hdmap=True,
+    load_path=PATH_STAGE_2A_PHASEA_CHECKPOINT,
+)
+
 
 cs = ConfigStore.instance()
 for _item in [
     STAGE_1A_MV_VIEW_EMB,
     STAGE_1B_MV_CROSSVIEW,
     STAGE_1C_MV_HDMAP_93F,
+    STAGE_1C_MV_HDMAP_153F,
     STAGE_1C_MV_HDMAP_189F,
+    STAGE_2A_CAUSAL_DF,
+    STAGE_2A_CAUSAL_DF_HDMAP,
 ]:
     cs.store(group="experiment", package="_global_", name=_item["job"]["name"], node=_item)

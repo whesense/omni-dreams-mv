@@ -289,6 +289,96 @@ BIDIRECTIONAL_COSMOS_V2_2B_NET_MININET_CROSSVIEW_HDMAP: LazyDict = L(Bidirection
 )
 
 
+# Stage 2a phase A — causal (autoregressive) student, no world-scenario control.
+# Causal cross-view backbone (block-causal masking via Flex-Attention) with the
+# 3-frontal cross-view topology. Initialised from the bidirectional stage-1b
+# weights and converted to causal via Diffusion Forcing. No HD-map branch yet.
+CAUSAL_COSMOS_V2_2B_NET_MININET_3FRONTAL: LazyDict = L(CausalCrossViewCosmosDiT)(
+    max_img_h=240,
+    max_img_w=240,
+    max_frames=128,
+    in_channels=16,
+    out_channels=16,
+    patch_spatial=2,
+    patch_temporal=1,
+    model_channels=2048,
+    num_blocks=28,
+    num_layers=28,
+    num_heads=16,
+    concat_padding_mask=True,
+    pos_emb_cls="rope3d",
+    pos_emb_learnable=True,
+    pos_emb_interpolation="crop",
+    use_adaln_lora=True,
+    adaln_lora_dim=256,
+    extra_per_block_abs_pos_emb=False,
+    rope_h_extrapolation_ratio=1.0,
+    rope_w_extrapolation_ratio=1.0,
+    rope_t_extrapolation_ratio=1.0,
+    sac_config=SACConfig(mode="block_wise"),
+    use_crossattn_projection=True,
+    crossattn_proj_in_channels=100352,
+    crossattn_emb_channels=1024,
+    use_wan_fp32_strategy=True,
+    n_cameras_emb=7,
+    view_condition_dim=6,
+    concat_view_embedding=False,
+    adaln_view_embedding=True,
+    enable_cross_view_attn=True,
+    cross_view_attn_map_str=AV2_3FRONTAL_CROSS_VIEW_ATTN_MAP,
+    camera_to_view_id=AV2_3FRONTAL_CAMERA_TO_VIEW_ID,
+    layer_mask=None,
+    v_split_mode=False,
+    postpone_checkpoint=False,
+)
+
+
+# Stage 2a phase B — causal student with the world-scenario / HD-map control
+# branch added on top of phase A. Control branch zero-initialised via
+# `use_control_gate=True`, consistent with the teacher (stage 1c).
+CAUSAL_COSMOS_V2_2B_NET_MININET_HDMAP_3FRONTAL: LazyDict = L(CausalCrossViewCosmosDiTHDMapConcat)(
+    max_img_h=240,
+    max_img_w=240,
+    max_frames=128,
+    in_channels=16,
+    out_channels=16,
+    patch_spatial=2,
+    patch_temporal=1,
+    model_channels=2048,
+    num_blocks=28,
+    num_layers=28,
+    num_heads=16,
+    concat_padding_mask=True,
+    pos_emb_cls="rope3d",
+    pos_emb_learnable=True,
+    pos_emb_interpolation="crop",
+    use_adaln_lora=True,
+    adaln_lora_dim=256,
+    extra_per_block_abs_pos_emb=False,
+    rope_h_extrapolation_ratio=1.0,
+    rope_w_extrapolation_ratio=1.0,
+    rope_t_extrapolation_ratio=1.0,
+    sac_config=SACConfig(mode="block_wise"),
+    use_crossattn_projection=True,
+    crossattn_proj_in_channels=100352,
+    crossattn_emb_channels=1024,
+    use_wan_fp32_strategy=True,
+    n_cameras_emb=7,
+    view_condition_dim=6,
+    concat_view_embedding=False,
+    adaln_view_embedding=True,
+    enable_cross_view_attn=True,
+    cross_view_attn_map_str=AV2_3FRONTAL_CROSS_VIEW_ATTN_MAP,
+    camera_to_view_id=AV2_3FRONTAL_CAMERA_TO_VIEW_ID,
+    layer_mask=None,
+    v_split_mode=False,
+    additional_concat_ch=16,
+    additional_init_method="random_init",
+    use_control_gate=True,
+    postpone_checkpoint=False,
+)
+
+
 def register_net():
     cs = ConfigStore.instance()
     cs.store(
@@ -326,4 +416,18 @@ def register_net():
         package="model.config.net",
         name="bidirectional_crossview_cosmos_hdmap_3frontal",
         node=BIDIRECTIONAL_COSMOS_V2_2B_NET_MININET_CROSSVIEW_HDMAP,
+    )
+    # Stage 2a phase A: causal multi-view student, no control (3-frontal).
+    cs.store(
+        group="net",
+        package="model.config.net",
+        name="causal_crossview_cosmos_3frontal",
+        node=CAUSAL_COSMOS_V2_2B_NET_MININET_3FRONTAL,
+    )
+    # Stage 2a phase B: causal multi-view student + HD-map control (3-frontal).
+    cs.store(
+        group="net",
+        package="model.config.net",
+        name="causal_crossview_cosmos_hdmap_3frontal",
+        node=CAUSAL_COSMOS_V2_2B_NET_MININET_HDMAP_3FRONTAL,
     )

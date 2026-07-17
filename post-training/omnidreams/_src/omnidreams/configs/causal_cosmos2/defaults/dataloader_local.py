@@ -41,6 +41,9 @@ _NUM_FRAMES = [
     ("29frames", 29),
     ("61frames", 61),
     ("93frames", 93),
+    # Longest window the AV2 clips support (they are 155-158 frames long); the
+    # 189-frame group needs source clips that no AV2 export currently provides.
+    ("153frames", 153),
     ("189frames", 189),
 ]
 

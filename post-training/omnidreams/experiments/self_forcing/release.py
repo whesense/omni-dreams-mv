@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import os
+
 from hydra.core.config_store import ConfigStore
 
 from omnidreams.checkpoints_omnidreams import (
@@ -141,7 +143,6 @@ COSMOS2_2B_SF_RES720P_FPS30_I2V_HDMAP_CHUNK2_VAE_ENCODE_LOC6: LazyDict = LazyDic
                     embedding_concat_strategy="full_concat",
                     compute_online=True,
                     ckpt_path="s3://bucket/cosmos_reasoning1/pretrained/Qwen_tokenizer/Qwen/Qwen2.5-VL-7B-Instruct",
-                    s3_credential_path="credentials/s3_checkpoint.secret",
                 ),
             )
         ),
@@ -197,10 +198,183 @@ COSMOS2_2B_SF_RES720P_FPS30_I2V_HDMAP_CHUNK2_VAE_ENCODE_LOC6: LazyDict = LazyDic
 )
 
 
-cs = ConfigStore.instance()
-cs.store(
-    group="experiment",
-    package="_global_",
-    name=COSMOS2_2B_SF_RES720P_FPS30_I2V_HDMAP_CHUNK2_VAE_ENCODE_LOC6["job"]["name"],
-    node=COSMOS2_2B_SF_RES720P_FPS30_I2V_HDMAP_CHUNK2_VAE_ENCODE_LOC6,
+# OmniDreams-MV (multi-view) L0 distillation — Self Forcing + DMD
+def _stage_checkpoint(env_var: str) -> str:
+    path = os.environ.get(env_var, "")
+    path = path.rstrip("/")
+    if not path.endswith("/model"):
+        path = os.path.join(path, "model")
+    return path
+
+
+PATH_STAGE_2A_PHASEB_CHECKPOINT = _stage_checkpoint("MV_CKPT_STAGE_2A_PHASEB")
+PATH_STAGE_1C_93F_TEACHER = _stage_checkpoint("MV_CKPT_STAGE_1C_93F")
+PATH_STAGE_1C_153F_TEACHER = _stage_checkpoint("MV_CKPT_STAGE_1C_153F")
+PATH_STAGE_1C_189F_TEACHER = _stage_checkpoint("MV_CKPT_STAGE_1C_189F")
+PATH_STAGE_L0A_CHECKPOINT = _stage_checkpoint("MV_CKPT_STAGE_L0A")
+
+
+def _mv_l0_self_forcing(name: str, net_ckpt: str, real_score_ckpt: str, fake_score_ckpt: str) -> LazyDict:
+    _net_common = dict(
+        state_t=24,
+        additional_concat_ch=16,
+        rope_enable_fps_modulation=False,
+        rope_h_extrapolation_ratio=3.0,
+        rope_w_extrapolation_ratio=3.0,
+        rope_t_extrapolation_ratio=24.0 / 24,
+        timestep_scale=0.001,
+    )
+    return LazyDict(
+        dict(
+            defaults=[
+                {"override /data_train": "video_local_720p_30fps_93frames_3frontal"},
+                {"override /data_val": "video_local_720p_30fps_93frames_3frontal"},
+                {"override /model": "fsdp_mv_hdmap"},
+                {"override /net": "causal_crossview_cosmos_hdmap_3frontal"},
+                {"override /net_real_score": "bidirectional_crossview_cosmos_hdmap_3frontal"},
+                {"override /net_fake_score": "bidirectional_crossview_cosmos_hdmap_3frontal"},
+                {"override /conditioner": "video_prediction_multiview_causal_conditioner_per_view_dropout_hdmap"},
+                {"override /optimizer": "adamw"},
+                {
+                    "override /callbacks": [
+                        "basic",
+                        "wandb_dmd",
+                        "cluster_speed",
+                    ]
+                },
+                {"override /checkpoint": "s3"},
+                {"override /tokenizer": "wan2pt1_tokenizer_hf"},
+                # Keep the self_forcing default ckpt_type "dcp_distill" (per-key
+                # optimizer_dict / scheduler_dict). Do NOT override to "dcp".
+                "_self_",
+            ],
+            job=dict(
+                group="omnidreams_mv",
+                name=name,
+                wandb_mode="disabled",
+            ),
+            model=dict(
+                config=dict(
+                    # chunk-2 self-forcing distillation, rolling cache window 6.
+                    num_frame_per_block=2,
+                    ema=dict(enabled=False),
+                    model_type="i2v",
+                    i2v_zero_latent_condition=True,
+                    use_vidprom_dataset=False,
+                    fsdp_shard_size=8,
+                    min_num_conditional_frames=1,
+                    max_num_conditional_frames=1,
+                    denoise_replace_gt_frames=True,
+                    context_noise=128,
+                    hdmap_process_method="vae_encoding",
+                    hdmap_selection_mode="all",
+                    net=dict(local_attn_size=6, **_net_common),
+                    net_real_score=dict(**_net_common),
+                    net_fake_score=dict(**_net_common),
+                    # Distillation parents (resolved via download_checkpoint;
+                    # local DCP dirs dispatch through load_internal_dcp_checkpoint_to_net).
+                    net_ckpt=net_ckpt,
+                    net_real_score_ckpt=real_score_ckpt,
+                    net_fake_score_ckpt=fake_score_ckpt,
+                    optimizer_fake_score_config=dict(
+                        lr=4e-7,
+                        weight_decay=1e-2,
+                        betas=(0.0, 0.999),
+                    ),
+                    conditioner=dict(
+                        use_video_condition=dict(
+                            dropout_rate=0.0,
+                        ),
+                        text=dict(
+                            dropout_rate=0.0,
+                            use_empty_string=False,
+                        ),
+                    ),
+                    text_encoder_class="reason1p1_7B",
+                    text_encoder_config=dict(
+                        embedding_concat_strategy="full_concat",
+                        compute_online=True,
+                        ckpt_path="s3://bucket/cosmos_reasoning1/pretrained/Qwen_tokenizer/Qwen/Qwen2.5-VL-7B-Instruct",
+                    ),
+                )
+            ),
+            optimizer=dict(
+                lr=2e-6,
+                weight_decay=1e-2,
+                betas=(0.0, 0.999),
+            ),
+            scheduler=dict(
+                f_max=[1.0],
+                f_min=[1.0],
+                f_start=[1.0],
+                warm_up_steps=[0],
+                cycle_lengths=[10_000],
+            ),
+            model_parallel=dict(
+                context_parallel_size=1,
+            ),
+            checkpoint=dict(
+                save_iter=50,
+                save_to_object_store=dict(enabled=False),
+                # net_ckpt / net_real_score_ckpt / net_fake_score_ckpt are loaded
+                # inside set_up_model via the registry; top-level load_path unused.
+                load_from_object_store=dict(enabled=False),
+                load_path="",
+                load_training_state=False,
+                strict_resume=False,
+            ),
+            trainer=dict(
+                max_iter=10_000,
+                logging_iter=10,
+                callbacks=dict(
+                    grad_clip=dict(clip_norm=10.0),
+                    iter_speed=dict(hit_thres=50),
+                    compile_tokenizer=dict(enabled=False),
+                ),
+            ),
+            upload_reproducible_setup=False,
+        ),
+        flags={"allow_objects": True},
+    )
+
+
+# Distillation with the short-context (93-frame) bidirectional teacher.
+MV_L0_SF_DMD_SHORT_TEACHER: LazyDict = _mv_l0_self_forcing(
+    name="mv_l0_sf_dmd_chunk2_hdmap_3frontal_shortteacher",
+    net_ckpt=PATH_STAGE_2A_PHASEB_CHECKPOINT,
+    real_score_ckpt=PATH_STAGE_1C_93F_TEACHER,
+    fake_score_ckpt=PATH_STAGE_1C_93F_TEACHER,
 )
+
+# continue fine-tuning the distilled generator with the long-context
+# bidirectional teacher to reduce long-rollout shifting artifacts
+MV_L0_SF_DMD_LONG_TEACHER: LazyDict = _mv_l0_self_forcing(
+    name="mv_l0_sf_dmd_chunk2_hdmap_3frontal_longteacher",
+    net_ckpt=PATH_STAGE_L0A_CHECKPOINT,
+    real_score_ckpt=PATH_STAGE_1C_189F_TEACHER,
+    fake_score_ckpt=PATH_STAGE_1C_189F_TEACHER,
+)
+
+# AV2 variant: the 189-frame teacher needs source clips no AV2 export provides
+# (clips are 155-158 frames), so distill against the 153-frame teacher instead
+MV_L0_SF_DMD_LONG_TEACHER_153F: LazyDict = _mv_l0_self_forcing(
+    name="mv_l0_sf_dmd_chunk2_hdmap_3frontal_longteacher_153f",
+    net_ckpt=PATH_STAGE_L0A_CHECKPOINT,
+    real_score_ckpt=PATH_STAGE_1C_153F_TEACHER,
+    fake_score_ckpt=PATH_STAGE_1C_153F_TEACHER,
+)
+
+
+cs = ConfigStore.instance()
+for _item in [
+    COSMOS2_2B_SF_RES720P_FPS30_I2V_HDMAP_CHUNK2_VAE_ENCODE_LOC6,
+    MV_L0_SF_DMD_SHORT_TEACHER,
+    MV_L0_SF_DMD_LONG_TEACHER,
+    MV_L0_SF_DMD_LONG_TEACHER_153F,
+]:
+    cs.store(
+        group="experiment",
+        package="_global_",
+        name=_item["job"]["name"],
+        node=_item,
+    )

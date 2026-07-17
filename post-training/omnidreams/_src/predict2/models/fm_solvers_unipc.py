@@ -455,7 +455,9 @@ class FlowUniPCMultistepScheduler(SchedulerMixin, ConfigMixin):
             if order == 2:
                 rhos_p = torch.tensor([0.5], dtype=x.dtype, device=device)
             else:
-                rhos_p = torch.linalg.solve(R[:-1, :-1], b[:-1]).to(device).to(x.dtype)
+                # Solve on CPU: R/b are tiny (order<=3); cusolverDnCreate can fail
+                # with CUSOLVER_STATUS_INTERNAL_ERROR under GPU memory pressure.
+                rhos_p = torch.linalg.solve(R[:-1, :-1].cpu(), b[:-1].cpu()).to(device).to(x.dtype)
         else:
             D1s = None
 
@@ -593,7 +595,9 @@ class FlowUniPCMultistepScheduler(SchedulerMixin, ConfigMixin):
         if order == 1:
             rhos_c = torch.tensor([0.5], dtype=x.dtype, device=device)
         else:
-            rhos_c = torch.linalg.solve(R, b).to(device).to(x.dtype)
+            # Solve on CPU: R/b are tiny (order<=3); cusolverDnCreate can fail
+            # with CUSOLVER_STATUS_INTERNAL_ERROR under GPU memory pressure.
+            rhos_c = torch.linalg.solve(R.cpu(), b.cpu()).to(device).to(x.dtype)
 
         if self.predict_x0:
             x_t_ = sigma_t / sigma_s0 * x - alpha_t * h_phi_1 * m0

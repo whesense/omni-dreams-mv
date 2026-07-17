@@ -16,7 +16,16 @@ from omnidreams._src.omnidreams.networks.causal_crossview_cosmos import CausalCr
 from omnidreams._src.omnidreams.networks.causal_crossview_hdmap_cosmos import (
     CausalCrossViewCosmosDiTHDMapConcat,
 )
+from omnidreams._src.omnidreams.networks.bidirectional_crossview_hdmap_cosmos import (
+    BidirectionalCrossViewCosmosDiTHDMapConcat,
+)
 from omnidreams._src.omnidreams.networks.minimal_v1_lvg_dit_hdmap import MinimalV1LVGDiTHdmapConcat
+
+# Reuse the AV2 3-frontal camera topology defined for the mid-training configs.
+from omnidreams._src.omnidreams.configs.causal_cosmos2_multiview.defaults.net import (
+    AV2_3FRONTAL_CAMERA_TO_VIEW_ID,
+    AV2_3FRONTAL_CROSS_VIEW_ATTN_MAP,
+)
 
 COSMOS_V1_7B_NET_MININET: LazyDict = L(MinimalV1LVGDiT)(
     max_img_h=240,
@@ -331,6 +340,92 @@ CAUSAL_COSMOS_V2_2B_NET_MININET_MV_HDMAP: LazyDict = L(CausalCrossViewCosmosDiTH
 )
 
 
+CAUSAL_COSMOS_V2_2B_NET_MININET_MV_HDMAP_3FRONTAL: LazyDict = L(CausalCrossViewCosmosDiTHDMapConcat)(
+    max_img_h=240,
+    max_img_w=240,
+    max_frames=128,
+    in_channels=16,
+    out_channels=16,
+    patch_spatial=2,
+    patch_temporal=1,
+    model_channels=2048,
+    num_blocks=28,
+    num_layers=28,
+    num_heads=16,
+    concat_padding_mask=True,
+    pos_emb_cls="rope3d",
+    pos_emb_learnable=True,
+    pos_emb_interpolation="crop",
+    use_adaln_lora=True,
+    adaln_lora_dim=256,
+    extra_per_block_abs_pos_emb=False,
+    rope_h_extrapolation_ratio=1.0,
+    rope_w_extrapolation_ratio=1.0,
+    rope_t_extrapolation_ratio=1.0,
+    sac_config=SACConfig(mode="block_wise"),
+    use_crossattn_projection=True,
+    crossattn_proj_in_channels=100352,
+    crossattn_emb_channels=1024,
+    use_wan_fp32_strategy=True,
+    n_cameras_emb=7,
+    view_condition_dim=6,
+    concat_view_embedding=False,
+    adaln_view_embedding=True,
+    enable_cross_view_attn=True,
+    cross_view_attn_map_str=AV2_3FRONTAL_CROSS_VIEW_ATTN_MAP,
+    camera_to_view_id=AV2_3FRONTAL_CAMERA_TO_VIEW_ID,
+    layer_mask=None,
+    v_split_mode=False,
+    additional_concat_ch=16,
+    additional_init_method="random_init",
+    use_control_gate=True,
+    postpone_checkpoint=True,
+    on_the_fly_checkpoint=True,
+)
+
+BIDIRECTIONAL_COSMOS_V2_2B_NET_MININET_MV_HDMAP_3FRONTAL: LazyDict = L(BidirectionalCrossViewCosmosDiTHDMapConcat)(
+    max_img_h=240,
+    max_img_w=240,
+    max_frames=128,
+    in_channels=16,
+    out_channels=16,
+    patch_spatial=2,
+    patch_temporal=1,
+    model_channels=2048,
+    num_blocks=28,
+    num_layers=28,
+    num_heads=16,
+    concat_padding_mask=True,
+    pos_emb_cls="rope3d",
+    pos_emb_learnable=True,
+    pos_emb_interpolation="crop",
+    use_adaln_lora=True,
+    adaln_lora_dim=256,
+    extra_per_block_abs_pos_emb=False,
+    rope_h_extrapolation_ratio=1.0,
+    rope_w_extrapolation_ratio=1.0,
+    rope_t_extrapolation_ratio=1.0,
+    timestep_scale=0.001,
+    sac_config=SACConfig(mode="block_wise"),
+    use_crossattn_projection=True,
+    crossattn_proj_in_channels=100352,
+    crossattn_emb_channels=1024,
+    use_wan_fp32_strategy=True,
+    n_cameras_emb=7,
+    view_condition_dim=6,
+    concat_view_embedding=False,
+    adaln_view_embedding=True,
+    enable_cross_view_attn=True,
+    cross_view_attn_map_str=AV2_3FRONTAL_CROSS_VIEW_ATTN_MAP,
+    camera_to_view_id=AV2_3FRONTAL_CAMERA_TO_VIEW_ID,
+    layer_mask=None,
+    v_split_mode=False,
+    additional_concat_ch=16,
+    additional_init_method="random_init",
+    use_control_gate=True,
+)
+
+
 def register_net():
     cs = ConfigStore.instance()
 
@@ -353,6 +448,13 @@ def register_net():
         name="cosmos_v2_2b_causal_multiview_hdmap",
         node=CAUSAL_COSMOS_V2_2B_NET_MININET_MV_HDMAP,
     )
+    # Stage L0 (MV distillation): 3-frontal causal HD-map student generator.
+    cs.store(
+        group="net",
+        package="model.config.net",
+        name="causal_crossview_cosmos_hdmap_3frontal",
+        node=CAUSAL_COSMOS_V2_2B_NET_MININET_MV_HDMAP_3FRONTAL,
+    )
 
     cs.store(
         group="net_real_score",
@@ -378,6 +480,13 @@ def register_net():
         name="cosmos_v2_2b_multiview_hdmap",
         node=COSMOS_V2_2B_NET_MININET_MV_HDMAP,
     )
+    # Stage L0 (MV distillation): 3-frontal bidirectional HD-map teacher.
+    cs.store(
+        group="net_real_score",
+        package="model.config.net_real_score",
+        name="bidirectional_crossview_cosmos_hdmap_3frontal",
+        node=BIDIRECTIONAL_COSMOS_V2_2B_NET_MININET_MV_HDMAP_3FRONTAL,
+    )
 
     cs.store(
         group="net_fake_score",
@@ -402,4 +511,11 @@ def register_net():
         package="model.config.net_fake_score",
         name="cosmos_v2_2b_multiview_hdmap",
         node=COSMOS_V2_2B_NET_MININET_MV_HDMAP,
+    )
+    # Stage L0 (MV distillation): 3-frontal bidirectional HD-map fake-score net.
+    cs.store(
+        group="net_fake_score",
+        package="model.config.net_fake_score",
+        name="bidirectional_crossview_cosmos_hdmap_3frontal",
+        node=BIDIRECTIONAL_COSMOS_V2_2B_NET_MININET_MV_HDMAP_3FRONTAL,
     )
