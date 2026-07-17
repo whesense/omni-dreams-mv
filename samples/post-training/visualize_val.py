@@ -66,9 +66,17 @@ import os
 
 import torch
 from omnidreams._src.imaginaire.lazy_config import instantiate
-from omnidreams._src.imaginaire.utils import log
+from omnidreams._src.imaginaire.utils import distributed, log, misc
 from omnidreams._src.imaginaire.utils.parallel_state_helper import is_tp_cp_pp_rank0
 from omnidreams._src.imaginaire.visualize.video import save_img_or_video
+from omnidreams._src.omnidreams.checkpointer.dcp import (
+    DefaultLoadPlanner,
+    DistributedCheckpointerS3Auto,
+    ModelWrapper,
+)
+from omnidreams._src.omnidreams.checkpointer.dcp import (
+    load as dcp_load,
+)
 from omnidreams._src.omnidreams.inference.inference_mv import (
     IS_PREPROCESSED_KEY,
     NUM_CONDITIONAL_FRAMES_KEY,
@@ -76,6 +84,7 @@ from omnidreams._src.omnidreams.inference.inference_mv import (
     prepare_multiview_data_batch,
     to_with_skip_tensor,
 )
+from omnidreams._src.omnidreams.utils.model_loader import load_model_from_checkpoint
 
 HDMAP_KEY = "control_input_hdmap_bbox"
 STATIC_KEY = "control_input_static_recon"
@@ -99,10 +108,116 @@ def _normalize_pixel_key(data_batch: dict, key: str) -> None:
     data_batch[key] = torch.clamp(data_batch[key], -1, 1)
 
 
+def _load_dcp_checkpoint(model, config, ckpt_path: str) -> None:
+    """Load a DCP-format checkpoint *directory* (what scripts.train actually
+    writes, e.g. ``.../checkpoints/iter_0006000/model``) directly.
+
+    ``load_model_state_dict_from_checkpoint``
+    (omnidreams/_src/omnidreams/utils/model_loader.py) hardcodes
+    ``load_from_local = True`` for every local (non-``s3://``) path, which
+    routes even DCP checkpoint directories through ``easy_io.load()`` --
+    a loader for single-file formats (.pt/.json/...) that raises
+    ``TypeError: Unsupported format`` on a directory with no extension. The
+    correct DCP-directory loading code exists right below it in that same
+    function but is unreachable because of the hardcode. This re-implements
+    just that reachable path here in the sample layer (nothing under
+    post-training/ is modified, per repo policy -- this bug should be
+    reported upstream for re-vendoring).
+    """
+    ckpt_path = str(ckpt_path)
+    if ckpt_path.startswith("s3://") and not ckpt_path.rstrip("/").endswith("/model"):
+        full_path = os.path.join(ckpt_path, "model")
+    else:
+        full_path = ckpt_path
+
+    checkpointer = DistributedCheckpointerS3Auto(
+        config.checkpoint, config.job, callbacks=None, disable_async=True
+    )
+    model_wrapper = ModelWrapper(model)
+    state_dict = model_wrapper.state_dict()
+    storage_reader = checkpointer.get_storage_reader(full_path)
+    dcp_load(
+        state_dict,
+        storage_reader=storage_reader,
+        planner=DefaultLoadPlanner(allow_partial_load=True),
+    )
+    model_wrapper.load_state_dict(state_dict)
+    torch.cuda.empty_cache()
+    log.info(f"Loaded DCP checkpoint from {full_path}", rank0_only=True)
+
+
 class StaticReconAblationInference(I2VInference):
     """I2VInference, extended to also render the same checkpoint's output
     with the static-recon hint held out, alongside the fully-conditioned
     (hdmap + static-recon) render, for direct comparison."""
+
+    def __init__(
+        self,
+        experiment_name: str,
+        ckpt_path: str,
+        config_file: str = "omnidreams/_src/omnidreams/configs/causal_cosmos2/config.py",
+        context_parallel_size: int = 1,
+        guidance: float = 5.0,
+        shift: float = 5.0,
+        num_sampling_steps: int = 35,
+        seed: int = 1,
+    ):
+        # Mirrors I2VInference.__init__, except the checkpoint load is done
+        # via _load_dcp_checkpoint instead of letting load_model_from_
+        # checkpoint attempt (and fail on) its broken local-DCP-directory
+        # path -- see that function's docstring.
+        self.experiment_name = experiment_name
+        self.ckpt_path = ckpt_path
+        self.config_file = config_file
+        self.context_parallel_size = context_parallel_size
+        self.guidance = guidance
+        self.shift = shift
+        self.num_sampling_steps = num_sampling_steps
+        self.process_group = None
+
+        if "RANK" in os.environ:
+            self._init_distributed()
+
+        misc.set_random_seed(seed=seed, by_rank=True)
+
+        self.model, self.config = load_model_from_checkpoint(
+            experiment_name=self.experiment_name,
+            s3_checkpoint_dir=self.ckpt_path,
+            config_file=self.config_file,
+            load_ema_to_reg=False,
+            instantiate_ema=False,
+            cache_text_encoder=True,
+            local_cache_dir=os.path.expanduser(
+                os.getenv("IMAGINAIRE_CACHE_DIR", "~/.cache/imaginaire")
+            ),
+            skip_load_model=True,
+        )
+        _load_dcp_checkpoint(self.model, self.config, self.ckpt_path)
+
+        try:
+            for pos_embedder in self.model.net.pos_embedder_options.values():
+                pos_embedder.reset_parameters()
+            log.info("Reset pos_embedder parameters")
+        except Exception as e:
+            try:
+                self.model.net.pos_embedder.reset_parameters()
+                log.info("Reset pos_embedder parameters")
+            except Exception as e2:
+                log.warning(f"Error resetting pos_embedder parameters: {e2}")
+            log.warning(f"Error resetting pos_embedder parameters: {e}")
+
+        self.rank0 = True
+        if self.context_parallel_size > 1:
+            self.model.net.enable_context_parallel(self.process_group)
+            self.rank0 = distributed.get_rank() == 0
+
+        self.model.eval()
+        self.model = self.model.to(dtype=torch.bfloat16)
+
+        self.model.config.split_cp_in_model = False
+        self.batch_size = 1
+        self.generate_cnt = 0
+        torch.cuda.empty_cache()
 
     def _preprocess_batch(self, data_batch: dict) -> dict:
         """Normalize video/hdmap/static-recon to [-1, 1], attach view
