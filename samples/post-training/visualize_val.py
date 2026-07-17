@@ -194,6 +194,18 @@ class StaticReconAblationInference(I2VInference):
         )
         _load_dcp_checkpoint(self.model, self.config, self.ckpt_path)
 
+        # inplace_compute_text_embeddings_online (inference_mv.py) reads
+        # self.model.neg_text_embeddings unconditionally, but that attribute
+        # is only ever initialized (to None, in __init__) by the multiview
+        # model classes (joint_causal_cosmos_mv_model.py and friends).
+        # CausalJointCosmosModelHdmap -- the single-view model E4 actually
+        # is -- never sets it, so the plain nn.Module attribute lookup
+        # raises AttributeError. Match what those multiview __init__s do:
+        # None means "no cached negative-prompt embedding yet", so it gets
+        # computed online each call.
+        if not hasattr(self.model, "neg_text_embeddings"):
+            self.model.neg_text_embeddings = None
+
         try:
             for pos_embedder in self.model.net.pos_embedder_options.values():
                 pos_embedder.reset_parameters()
