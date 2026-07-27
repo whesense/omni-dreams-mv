@@ -397,7 +397,14 @@ def main() -> None:
     torch.backends.cudnn.deterministic = True
     torch.set_grad_enabled(False)
 
+    # Resolve to an absolute path up front and log it below -- visualize_val.sh
+    # cd's into post-training/ before invoking this script, so a relative
+    # --save_root (the default) lands under post-training/results/..., not
+    # the repo root. Printing the resolved path avoids "it ran but I can't
+    # find the videos" confusion.
+    args.save_root = os.path.abspath(args.save_root)
     os.makedirs(args.save_root, exist_ok=True)
+    log.info(f"Videos will be saved under: {args.save_root}", rank0_only=True)
 
     engine = StaticReconAblationInference(
         experiment_name=args.experiment,

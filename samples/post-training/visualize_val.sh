@@ -21,6 +21,12 @@
 # Usage (from repo root):
 #   bash samples/post-training/visualize_val.sh <ckpt_path> <val_data_root> [extra python args...]
 #
+# <ckpt_path> accepts either a specific iteration dir (.../iter_000006000 or
+# .../iter_000006000/model) or the parent "checkpoints/" dir -- in the latter
+# case this resolves to the highest iter_* subdirectory automatically, so
+# you can keep pointing at the same checkpoints/ folder as training
+# progresses instead of updating the iteration number by hand.
+#
 # Prereq: setup_env.sh has run (venv built). Runs single-GPU by default
 # (context_parallel_size=1); pass --context_parallel_size N plus wrap the
 # whole invocation in torchrun yourself if you need CP>1.
@@ -36,6 +42,24 @@ CKPT_PATH="$1"
 VAL_DATA_ROOT="$2"
 shift 2
 EXTRA_ARGS=("$@")
+
+# Auto-resolve "checkpoints/" -> "checkpoints/iter_<latest>/model" (local
+# paths only; s3:// / non-existent paths are passed through untouched --
+# e.g. a fresh checkpoint dir that hasn't materialized on this node's view
+# of a shared filesystem yet).
+if [[ -d "$CKPT_PATH" ]]; then
+  base="$(basename "$CKPT_PATH")"
+  parent_base="$(basename "$(dirname "$CKPT_PATH")")"
+  if [[ "$base" != iter_* && "$parent_base" != iter_* ]]; then
+    latest_iter="$(find "$CKPT_PATH" -maxdepth 1 -type d -name 'iter_*' | sort | tail -1)"
+    if [[ -z "$latest_iter" ]]; then
+      echo "ERROR: no iter_* checkpoints found under $CKPT_PATH" >&2
+      exit 1
+    fi
+    CKPT_PATH="$latest_iter/model"
+    echo "Resolved latest checkpoint: $CKPT_PATH"
+  fi
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REL="${OMNI_RELEASE_DIR:-$(cd "$SCRIPT_DIR/../.." && pwd)/post-training}"
