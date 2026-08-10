@@ -380,8 +380,13 @@ class I2VInference:
             negative_prompt=negative_prompt,
         )
 
-        # Store hdmap for visualization before model processing
+        # Store hdmap/static-recon for visualization before model processing
+        # (get_data_and_condition below VAE-encodes these in place, so they must
+        # be captured now while still in normalized pixel space — see the
+        # control_input_static_recon normalization block above, added so this
+        # capture is meaningful for it too, not just hdmap).
         control_input_hdmap_bbox_viz = data_batch.get("control_input_hdmap_bbox")
+        control_input_static_recon_viz = data_batch.get("control_input_static_recon")
         data_batch = self.model.get_data_batch_with_latent_view_indices(data_batch)
         raw_data, x0, condition = self.model.get_data_and_condition(data_batch)
 
@@ -415,6 +420,10 @@ class I2VInference:
             to_show = [
                 video.float().cpu(),
             ]
+            # Include static-recon in visualization if present. Inserted before hdmap
+            # below so final stack order (top to bottom) is [hdmap, static_recon, video].
+            if control_input_static_recon_viz is not None:
+                to_show.insert(0, control_input_static_recon_viz.float().cpu())
             # Include hdmap in visualization if present
             if control_input_hdmap_bbox_viz is not None:
                 to_show.insert(0, control_input_hdmap_bbox_viz.float().cpu())
