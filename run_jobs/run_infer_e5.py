@@ -19,11 +19,13 @@ BASE_IMAGE = "cr.ai.cloud.ru/5abd3ca5-ad02-487c-8516-197be6c1b5ac/omnidreams:v2"
 CKPT_ITER = ""
 CKPT_PATH = ""
 
-# Set COMPARE_STATIC_RECON = True to scan scenes instead of the normal per-sample render:
-# for each sample in [SAMPLE_INDEX, SAMPLE_INDEX+NUM_COMPARE_SAMPLES), generates it twice
-# (with/without control_input_static_recon, same seed) and saves one gt+with+without stacked
-# video per sample. See infer_e5.sh's COMPARE_ARGS block for how these get forwarded.
-COMPARE_STATIC_RECON = False
+# infer_e5.sh itself now defaults to this scan mode (COMPARE_STATIC_RECON=1 there too), so
+# these three only need editing if you want a different range or want to go back to the
+# plain single-sample render (COMPARE_STATIC_RECON = False below). For each sample in
+# [SAMPLE_INDEX, SAMPLE_INDEX+NUM_COMPARE_SAMPLES), generates it twice (with/without
+# control_input_static_recon, same seed) and saves one gt+with+without stacked video per
+# sample instead of the normal infer_sample_* output.
+COMPARE_STATIC_RECON = True
 SAMPLE_INDEX = 0
 NUM_COMPARE_SAMPLES = 20
 
@@ -32,10 +34,9 @@ if CKPT_PATH:
     env_vars["CKPT_PATH"] = CKPT_PATH
 elif CKPT_ITER:
     env_vars["CKPT_ITER"] = CKPT_ITER
-if COMPARE_STATIC_RECON:
-    env_vars["COMPARE_STATIC_RECON"] = "1"
-    env_vars["SAMPLE_INDEX"] = str(SAMPLE_INDEX)
-    env_vars["NUM_COMPARE_SAMPLES"] = str(NUM_COMPARE_SAMPLES)
+env_vars["COMPARE_STATIC_RECON"] = "1" if COMPARE_STATIC_RECON else "0"
+env_vars["SAMPLE_INDEX"] = str(SAMPLE_INDEX)
+env_vars["NUM_COMPARE_SAMPLES"] = str(NUM_COMPARE_SAMPLES)
 
 env_prefix = "".join(f"{k}={v} " for k, v in env_vars.items())
 
