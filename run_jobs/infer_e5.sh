@@ -10,8 +10,15 @@ fi
 # non-causal, hdmap + static_recon dual-hint fusion). Uses the Hydra
 # experiment config from training (E5), not job.name — job.name is only used
 # below to locate the checkpoint dir that train_e5.sh wrote to.
-
-OMNI_ROOT="${OMNI_ROOT:-/opt/omni-dreams}"
+#
+# Unlike infer.sh (E1), OMNI_ROOT defaults to the NFS checkout, not the
+# baked /opt/omni-dreams image: the static-recon (E4/E5) experiment defs in
+# post-training/omnidreams/experiments/causal/release.py may postdate the
+# last image bake, and Hydra's ConfigStore only has whatever
+# omnidreams.experiments resolves to on PYTHONPATH at import time. train_e5.sh
+# reads from this same NFS path, so this is guaranteed to have the checkpoint
+# it wrote matched by an experiment registration that actually knows it.
+OMNI_ROOT="${OMNI_ROOT:-/home/jovyan/users/shirokov/omni-dreams-mv}"
 RUN_JOBS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "${OMNI_ROOT}"
 
