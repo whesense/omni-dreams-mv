@@ -355,6 +355,21 @@ class I2VInference:
                 data_batch["control_input_hdmap_bbox"] = data_batch["control_input_hdmap_bbox"] / 127.5 - 1.0
             data_batch["control_input_hdmap_bbox"] = torch.clamp(data_batch["control_input_hdmap_bbox"], -1, 1)
 
+        # Preprocess static-recon condition if present (E4/E5 dual-hint checkpoints).
+        # Mirrors the control_input_hdmap_bbox block above — without this, the raw
+        # (un-normalized) tensor reaches CausalJointCosmosModelHdmap.get_data_and_condition's
+        # "is this already VAE-encoded?" heuristic (checks whether values fall inside
+        # [-1, 1]), which misreads raw pixel-range values as already-encoded and skips
+        # VAE-encoding. The un-encoded hint then keeps its raw per-frame length (e.g. 93,
+        # from dataloader_train.augmentation_config.num_video_frames) instead of collapsing
+        # to the VAE-encoded latent length, which fails context-parallel split divisibility
+        # in MultiViewConditionCausal.broadcast ("93 cannot divide cp_size 8").
+        if "control_input_static_recon" in data_batch:
+            data_batch["control_input_static_recon"] = data_batch["control_input_static_recon"].float()
+            if not data_batch.get(IS_PREPROCESSED_KEY, False):
+                data_batch["control_input_static_recon"] = data_batch["control_input_static_recon"] / 127.5 - 1.0
+            data_batch["control_input_static_recon"] = torch.clamp(data_batch["control_input_static_recon"], -1, 1)
+
         data_batch[IS_PREPROCESSED_KEY] = True
         data_batch = to_with_skip_tensor(data_batch, **self.model.tensor_kwargs)
 

@@ -55,15 +55,30 @@ class CausalJointCosmosModelHdmap(CausalJointCosmosModel):
 
             hint_value = data_batch[hint_key]
             if self.hdmap_process_method == "vae_encoding":
+                # Debug instrumentation: the encode/skip decision right below is a fragile
+                # value-range heuristic ("if it's outside [-1,1], assume it's already latent
+                # and skip encoding") that misfires at inference for reasons not yet root-caused
+                # (T stays at the raw dataloader num_video_frames instead of collapsing to the
+                # VAE-encoded latent length, which later fails CP-split divisibility in
+                # MultiViewConditionCausal.broadcast). Log the actual dtype/shape/range so the
+                # next run tells us which branch fires and why, instead of guessing further.
+                log.info(
+                    f"[hint-debug] {hint_key}: shape={tuple(hint_value.shape)} dtype={hint_value.dtype} "
+                    f"is_floating_point={torch.is_floating_point(hint_value)} "
+                    f"min={hint_value.min().item() if torch.is_floating_point(hint_value) else 'n/a'} "
+                    f"max={hint_value.max().item() if torch.is_floating_point(hint_value) else 'n/a'}"
+                )
                 # ! xuanchir: during inference, we double process the hint value; need to check this again
                 if torch.is_floating_point(hint_value) and not (
                     torch.all((hint_value >= -1.0001) & (hint_value <= 1.0001))
                 ):
                     warning_msg = f"Hint value {hint_key} is not in the range [-1, 1]. get data range [{hint_value.min()}, {hint_value.max()}]"
                     log.warning(warning_msg)
+                    log.info(f"[hint-debug] {hint_key}: SKIPPED encode, left shape={tuple(hint_value.shape)}")
                 else:
                     control_input = self.process_hint_value(data_batch, hint_key)
                     data_batch[hint_key] = self.encode(control_input).contiguous().to(**self.tensor_kwargs)
+                    log.info(f"[hint-debug] {hint_key}: ENCODED, new shape={tuple(data_batch[hint_key].shape)}")
 
             elif self.hdmap_process_method == "pixel_shuffle":
                 if hint_value.shape[1] != 3:
