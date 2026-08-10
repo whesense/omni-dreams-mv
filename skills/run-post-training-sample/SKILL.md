@@ -27,9 +27,9 @@ upstream bugs — surface them.
 * [`post-training/README.md`](../../post-training/README.md) — release tree
   overview.
 
-The release tree itself lives at `post-training/`. It is **never edited in
-place** — every adaptation goes through this `samples/post-training/`
-directory.
+The release tree itself lives at `post-training/`. Upstream it's synced/re-vendored from an
+internal source, but this is a fork — local edits there are fine when they're the right fix; prefer
+`samples/post-training/` for purely sample-side adaptations.
 
 ## Hardware
 
@@ -258,15 +258,13 @@ Acceptance:
 
 ## Hard rules
 
-1. Never edit anything inside `post-training/`. If a fix has to land
-   there, surface it; the maintainer will push upstream and re-vendor.
-2. Don't bypass `triton_per_rank_wrap.sh`. It exists to defeat a real
+1. Don't bypass `triton_per_rank_wrap.sh`. It exists to defeat a real
    `os.replace ENOTEMPTY` race when 8 ranks compile identical Triton
    kernels on a Lustre filesystem.
-3. Don't add or modify dataset path strings in this directory unless you
+2. Don't add or modify dataset path strings in this directory unless you
    are intentionally tracking the relocation. The path lives in QUICKSTART;
    `setup_env.sh` reads from it. Reduce duplication, don't add it.
-4. Don't `git push --force` on shared branches; don't skip git hooks.
+3. Don't `git push --force` on shared branches; don't skip git hooks.
 
 If you hit something not covered above, prefer reading
 [`post-training/docs/setup.md`](../../post-training/docs/setup.md) before

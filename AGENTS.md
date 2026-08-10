@@ -31,7 +31,7 @@ Start at the repo root and follow links into each sample; the READMEs are the so
 - [`samples/post-training/README.md`](samples/post-training/README.md) — fine-tune sample orientation map
   - [`samples/post-training/QUICKSTART.md`](samples/post-training/QUICKSTART.md) — four-step zero-to-training recipe
   - [`skills/run-post-training-sample/SKILL.md`](skills/run-post-training-sample/SKILL.md) — agent-runnable E1/E2/E3 procedure
-- [`post-training/README.md`](post-training/README.md) — release tree overview (**never edited in place**)
+- [`post-training/README.md`](post-training/README.md) — release tree overview
   - [`post-training/docs/setup.md`](post-training/docs/setup.md) — env vars, CUDA / Triton / glibc troubleshooting
 
 ## Tool-specific notes
