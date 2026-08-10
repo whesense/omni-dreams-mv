@@ -117,6 +117,22 @@ echo "[$(hostname)] checkpoint=${CKPT_PATH}"
 echo "[$(hostname)] data_root=${DATA_ROOT}"
 echo "[$(hostname)] save_root=${SAVE_ROOT}"
 
+# Optional: SAMPLE_INDEX=0 NUM_COMPARE_SAMPLES=20 COMPARE_STATIC_RECON=1 bash run_jobs/infer_e5.sh
+# generates dataloader samples [SAMPLE_INDEX, SAMPLE_INDEX+NUM_COMPARE_SAMPLES) each twice
+# (with/without control_input_static_recon, same seed) and saves one gt+with+without stacked
+# video per sample instead of the normal per-sample outputs. These must land before the `--`
+# below — infer_i2v.py's own argparse, not Hydra.
+COMPARE_ARGS=()
+if [[ -n "${SAMPLE_INDEX:-}" ]]; then
+  COMPARE_ARGS+=(--sample_index "${SAMPLE_INDEX}")
+fi
+if [[ -n "${NUM_COMPARE_SAMPLES:-}" ]]; then
+  COMPARE_ARGS+=(--num_compare_samples "${NUM_COMPARE_SAMPLES}")
+fi
+if [[ "${COMPARE_STATIC_RECON:-0}" == "1" ]]; then
+  COMPARE_ARGS+=(--compare_static_recon)
+fi
+
 python -m torch.distributed.run \
   --nproc_per_node="${TORCHRUN_NPROC}" \
   --master_port="${TORCHRUN_PORT}" \
@@ -131,9 +147,11 @@ python -m torch.distributed.run \
   --fps "${FPS:-10}" \
   --save_root "${SAVE_ROOT}" \
   --save_output_for_viz \
+  "${COMPARE_ARGS[@]}" \
   -- \
   dataloader_train.data_root="${DATA_ROOT}" \
   dataloader_train.augmentation_config.resolution_hw=[704,1280] \
   dataloader_train.augmentation_config.fps_downsample_factor=1 \
   model_parallel.context_parallel_size="${RENDER_CP}" \
+  dataloader_train.val_holdout_frac=1.0 \
   "$@"

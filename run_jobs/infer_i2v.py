@@ -196,10 +196,116 @@ def parse_arguments() -> tuple[argparse.Namespace, list[str]]:
         action="store_true",
         help="Save generated video together with ground truth for comparison",
     )
+    parser.add_argument(
+        "--sample_index",
+        type=int,
+        default=0,
+        help="First dataloader-enumerated sample index to use with --compare_static_recon",
+    )
+    parser.add_argument(
+        "--num_compare_samples",
+        type=int,
+        default=1,
+        help="With --compare_static_recon: how many consecutive samples starting at "
+        "--sample_index to process (e.g. 20 to scan the first 20 scenes for the right one)",
+    )
+    parser.add_argument(
+        "--compare_static_recon",
+        action="store_true",
+        help="Ignore --max_samples; instead take --num_compare_samples consecutive samples "
+        "starting at --sample_index and generate each twice with the same seed (once as-is, "
+        "once with control_input_static_recon zeroed out), saving one "
+        "[gt, with_static_recon, without_static_recon] stacked video per sample so the effect "
+        "of the static-recon hint can be inspected directly.",
+    )
     args, unknown = parser.parse_known_args()
     if unknown and unknown[0] == "--":
         unknown = unknown[1:]
     return args, unknown
+
+
+def _to01(x: torch.Tensor) -> torch.Tensor:
+    """Normalize a (B,C,T,H,W) or (C,T,H,W) tensor to [0,1] float, dropping any batch dim."""
+    x = x.detach().cpu()
+    is_uint8 = x.dtype == torch.uint8
+    x = x.float()
+    if x.ndim == 5:
+        x = x[0]
+    return x.div(255.0) if is_uint8 else ((x + 1.0) / 2.0).clamp(0, 1)
+
+
+def _compare_one_sample(i2v_cli, idx: int, target_batch: dict, args, rank0: bool) -> None:
+    import copy
+
+    if "control_input_static_recon" not in target_batch:
+        log.warning(f"[compare_static_recon] sample {idx}: no control_input_static_recon in batch, skipping")
+        return
+
+    gen_kwargs = dict(
+        guidance=args.guidance,
+        seed=args.seed,
+        num_steps=args.num_steps,
+        shift=args.shift,
+        use_negative_prompt=args.use_negative_prompt,
+        negative_prompt=args.negative_prompt,
+        save_output_for_viz=False,
+    )
+
+    # Separate deepcopies so generate_from_batch's in-place mutations (normalization,
+    # VAE-encoding hints via get_data_and_condition) on one variant can't leak into the other.
+    batch_with = copy.deepcopy(target_batch)
+    batch_with[NUM_CONDITIONAL_FRAMES_KEY] = args.num_conditional_frames
+    i2v_cli.clear_cache()
+    log.info(f"[compare_static_recon] sample {idx}: generating WITH static_recon")
+    video_with = i2v_cli.generate_from_batch(batch_with, **gen_kwargs)
+
+    batch_without = copy.deepcopy(target_batch)
+    batch_without[NUM_CONDITIONAL_FRAMES_KEY] = args.num_conditional_frames
+    # Zero the raw hint (matches how conditioner.control_input_static_recon.dropout_rate
+    # ablates it during training) rather than dropping the key entirely — the model
+    # architecture always expects this hint to be present when hint_channels configures it.
+    batch_without["control_input_static_recon"] = torch.zeros_like(batch_without["control_input_static_recon"])
+    i2v_cli.clear_cache()
+    log.info(f"[compare_static_recon] sample {idx}: generating WITHOUT static_recon")
+    video_without = i2v_cli.generate_from_batch(batch_without, **gen_kwargs)
+
+    if not rank0:
+        return
+
+    tensors = [_to01(video_with), _to01(video_without)]
+    gt_video = target_batch.get("video")
+    if torch.is_tensor(gt_video):
+        tensors.insert(0, _to01(gt_video))
+
+    min_t = min(t.shape[1] for t in tensors)
+    tensors = [t[:, :min_t] for t in tensors]
+    stacked = torch.cat(tensors, dim=2)  # (C,T,H,W) -> stack along H: gt / with / without, top to bottom
+
+    save_name = f"compare_static_recon_sample{idx}"
+    save_img_or_video(stacked, f"{args.save_root}/{save_name}", fps=args.fps)
+    log.info(f"[compare_static_recon] sample {idx}: saved gt+with+without to {args.save_root}/{save_name}")
+
+
+def _run_compare_static_recon(i2v_cli, dataloader, args, rank0: bool) -> None:
+    start = args.sample_index
+    end = start + args.num_compare_samples
+    n_done = 0
+    for i, batch in enumerate(dataloader):  # type: ignore[arg-type]
+        if i < start:
+            continue
+        if i >= end:
+            break
+        _compare_one_sample(i2v_cli, i, batch, args, rank0)
+        n_done += 1
+    if n_done == 0:
+        raise RuntimeError(
+            f"sample_index={start} not found (dataloader exhausted before reaching it — fewer samples than that)"
+        )
+    if n_done < args.num_compare_samples:
+        log.warning(
+            f"[compare_static_recon] requested {args.num_compare_samples} samples starting at {start}, "
+            f"but dataloader only had {n_done}"
+        )
 
 
 def main() -> None:
@@ -235,6 +341,12 @@ def main() -> None:
         )
 
     dataloader = instantiate(i2v_cli.config.dataloader_train, is_train=False, num_workers=0)
+
+    if args.compare_static_recon:
+        _run_compare_static_recon(i2v_cli, dataloader, args, rank0)
+        i2v_cli.cleanup()
+        return
+
     for i, batch in enumerate(dataloader):  # type: ignore[arg-type]
         if i >= args.max_samples:
             break
