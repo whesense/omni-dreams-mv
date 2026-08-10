@@ -126,6 +126,18 @@ class CausalJointCosmosModelHdmap(CausalJointCosmosModel):
         else:
             num_conditional_frames = 1
 
+        # Must run before conditioner.get_condition_(with_negative_prompt|uncondition)
+        # below: this VAE-encodes preset_hint_keys (control_input_hdmap_bbox /
+        # control_input_static_recon) in place on data_batch_with_latent_view_indices,
+        # collapsing their raw per-pixel-frame length (num_video_frames, e.g. 93) down
+        # to the latent frame count. training_step() (joint_causal_cosmos_model.py)
+        # does this first for the same reason. Building condition/uncondition before
+        # this call (the previous order here) makes the conditioner capture the raw,
+        # unencoded hint tensors — broadcast_split_for_model_parallelsim's CP split
+        # then fails with e.g. "93 cannot divide cp_size 8" since the raw frame count
+        # isn't a multiple of context_parallel_size, unlike the encoded latent length.
+        _, x0, _ = self.get_data_and_condition(data_batch_with_latent_view_indices)
+
         if is_negative_prompt:
             condition, uncondition = self.conditioner.get_condition_with_negative_prompt(
                 data_batch_with_latent_view_indices
@@ -136,8 +148,6 @@ class CausalJointCosmosModelHdmap(CausalJointCosmosModel):
         is_image_batch = self.is_image_batch(data_batch_with_latent_view_indices)
         condition = condition.edit_data_type(DataType.IMAGE if is_image_batch else DataType.VIDEO)
         uncondition = uncondition.edit_data_type(DataType.IMAGE if is_image_batch else DataType.VIDEO)
-
-        _, x0, _ = self.get_data_and_condition(data_batch_with_latent_view_indices)
 
         # Compute state_t dynamically based on num_video_frames_per_view
         state_t = int(
