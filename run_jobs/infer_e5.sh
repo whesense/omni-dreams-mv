@@ -82,6 +82,14 @@ SAVE_ROOT="${SAVE_ROOT:-${JOB_DIR}/infer_val}"
 
 CKPT_ROOT="${JOB_DIR}/checkpoints"
 CKPT_PATH="${CKPT_PATH:-}"
+# Default pin — set here, not passed in from run_infer_e5.py, because mpirun's job
+# launcher does not run `script` through a shell: it tokenizes the string and treats
+# the first token as the executable, so a `VAR=value bash ...` shell-style prefix from
+# the Python side breaks with "mpirun was unable to find the specified executable file"
+# (it tries to exec "VAR=value" itself). Env vars for this script must be real
+# environment variables set before invocation, or defaulted in here — never passed as
+# a leading `KEY=VAL` token in the job's script string.
+CKPT_ITER="${CKPT_ITER:-10000}"
 if [[ -z "${CKPT_PATH}" ]]; then
   if [[ -n "${CKPT_ITER:-}" ]]; then
     CKPT_PATH="${CKPT_ROOT}/iter_$(printf '%09d' "${CKPT_ITER}")/model"
