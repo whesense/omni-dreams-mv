@@ -120,7 +120,20 @@ class I2VInferenceWithOverrides(I2VInference):
         else:
             log.warning("self.model.net.pos_embedder not available, skipping reset_parameters()")
 
-        self.model.config.split_cp_in_model = False
+        # Do NOT force split_cp_in_model=False here. It's a no-op for causal/
+        # chunked checkpoints (E1: split_cp_in_model=False at training time —
+        # CP is realized externally via the chunk-by-chunk generation loop,
+        # enable_context_parallel() above is enough). But bidirectional
+        # full-block checkpoints (E2/E5: num_frame_per_block == state_t,
+        # split_cp_in_model=True at training time — see
+        # post-training/omnidreams/experiments/causal/release.py:201,470)
+        # have no chunk loop to split CP across externally; CP must be
+        # realized inside the single full-block forward pass instead. Forcing
+        # this to False for those checkpoints desyncs the per-rank tensor
+        # shapes fed into pos_embedder (rope embedding concat failures like
+        # "Expected size 128 but got size 192"). Leave it at whatever value
+        # load_model_from_checkpoint already resolved from the experiment's
+        # own training config.
         self.batch_size = 1
         self.generate_cnt = 0
         torch.cuda.empty_cache()
