@@ -42,13 +42,18 @@ if [[ "${NUM_GPUS}" -le 0 ]]; then
   exit 1
 fi
 
-TORCHRUN_NPROC="${TORCHRUN_NPROC:-${NPROC:-${NUM_GPUS}}}"
+# Unlike training (which needs context_parallel_size=8 to fit E5's memory
+# footprint across a large batch), single-clip inference of a T=24-latent-frame
+# block fits comfortably on one GPU. Default to a single-process, CP=1 launch
+# — the min-8-GPU floor from training (CLAUDE.md/SKILL.md) doesn't apply to
+# inference, and multi-rank CP=1 would additionally race: infer_i2v.py's main()
+# only guards video-file writes behind `if context_parallel_size > 1: rank0 =
+# (rank==0)`, so with CP=1 every rank thinks it's rank0 and all would write the
+# same output file concurrently. Override TORCHRUN_NPROC to run on more GPUs,
+# but keep NPROC/CP equal to avoid that race unless you know the batching story.
+TORCHRUN_NPROC="${TORCHRUN_NPROC:-${NPROC:-1}}"
 TORCHRUN_PORT="${TORCHRUN_PORT:-${MASTER_PORT:-12349}}"
-
-if (( TORCHRUN_NPROC < 8 )); then
-  echo "ERROR: inference requires at least 8 GPUs for this config; detected TORCHRUN_NPROC=${TORCHRUN_NPROC}" >&2
-  exit 2
-fi
+RENDER_CP="${RENDER_CP:-${TORCHRUN_NPROC}}"
 
 # shellcheck disable
 source samples/post-training/_env.sh
@@ -118,7 +123,7 @@ python -m torch.distributed.run \
   "${RUN_JOBS_DIR}/infer_i2v.py" \
   --experiment "${HYDRA_EXPERIMENT}" \
   --ckpt_path "${CKPT_PATH}" \
-  --context_parallel_size "${TORCHRUN_NPROC}" \
+  --context_parallel_size "${RENDER_CP}" \
   --input_is_train_data \
   --max_samples "${MAX_SAMPLES:-1}" \
   --num_conditional_frames "${NUM_CONDITIONAL_FRAMES:-1}" \
@@ -130,5 +135,5 @@ python -m torch.distributed.run \
   dataloader_train.data_root="${DATA_ROOT}" \
   dataloader_train.augmentation_config.resolution_hw=[704,1280] \
   dataloader_train.augmentation_config.fps_downsample_factor=1 \
-  model_parallel.context_parallel_size="${TORCHRUN_NPROC}" \
+  model_parallel.context_parallel_size="${RENDER_CP}" \
   "$@"
