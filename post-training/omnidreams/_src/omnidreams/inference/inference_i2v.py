@@ -318,6 +318,7 @@ class I2VInference:
         save_output_for_viz: bool = False,
         output_path: str | None = None,
         output_name: str | None = None,
+        zero_static_recon_latent: bool = False,
     ) -> torch.Tensor:
         """Generate video tensor from batch.
 
@@ -332,6 +333,13 @@ class I2VInference:
             save_output_for_viz: Whether to save output for visualization.
             output_path: Path to save visualization output.
             output_name: Name of the output video.
+            zero_static_recon_latent: After ``get_data_and_condition`` VAE-encodes
+                the hints, zero the ``control_input_static_recon`` *latent* — this
+                reproduces the model's trained dropout exactly
+                (``random_dropout_input`` multiplies the conditioner tensor by 0;
+                the hint ``PatchEmbed`` is bias-free, so a zero latent contributes
+                nothing). Use this for a clean "no static-recon" ablation rather
+                than feeding a VAE-encoded black frame (a nonzero OOD signal).
         Returns:
             Tensor with values in the range [-1, 1], shape (B, C, T, H, W).
         """
@@ -389,6 +397,16 @@ class I2VInference:
         control_input_static_recon_viz = data_batch.get("control_input_static_recon")
         data_batch = self.model.get_data_batch_with_latent_view_indices(data_batch)
         raw_data, x0, condition = self.model.get_data_and_condition(data_batch)
+
+        if zero_static_recon_latent and "control_input_static_recon" in data_batch:
+            # get_data_and_condition just VAE-encoded the hint in place; zero the
+            # latent so the static-recon branch contributes nothing (== trained
+            # dropout). generate_samples_from_batch re-reads this key into the
+            # condition; the per-hint "already encoded" marker keeps it from
+            # re-encoding the zeros.
+            data_batch["control_input_static_recon"] = torch.zeros_like(
+                data_batch["control_input_static_recon"]
+            )
 
         with torch.no_grad():
             log.info("Start inference", rank0_only=True)

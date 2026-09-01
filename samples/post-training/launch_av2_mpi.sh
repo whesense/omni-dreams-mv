@@ -241,10 +241,10 @@ SAVE_ITER="checkpoint.save_iter=${SAVE_ITER_VALUE}"
 # max_iter is cut down to a few thousand, the LR never actually decays over
 # the run. Keep this derived from MAX_ITER_VALUE so the two can't drift.
 CYCLE_LENGTHS="scheduler.cycle_lengths=[${MAX_ITER_VALUE}]"
-# EXPERIMENT=4/5-only: control_input_static_recon's CFG-style drop
-# probability defaults to 0.0 in the release config (always-on hint) — raise
-# it so the model also learns a usable unconditioned mode, mirroring the
-# existing text dropout_rate=0.2.
+# EXPERIMENT=4/5-only: control_input_static_recon's CFG-style drop probability.
+# The static_recon conditioner node already defaults to 0.2 in the release
+# config (unlike the always-on hdmap hint); this override just pins it
+# explicitly so a change to that default can't silently alter these runs.
 DROPOUT_RATE="model.config.conditioner.control_input_static_recon.dropout_rate=0.2"
 # EXPERIMENT=4-only: trainer.run_validation defaults to False for this
 # experiment (unlike the teacher/E5 recipe, which has it on by default) —

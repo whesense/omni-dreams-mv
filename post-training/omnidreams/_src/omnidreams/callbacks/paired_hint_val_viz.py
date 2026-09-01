@@ -1,0 +1,297 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+"""In-training validation callback: labeled GT / HD-map / static-recon /
+generated comparison videos.
+
+Once per selected validation round it renders the first ``num_samples`` clips of
+a curated scene set (``scenes_data_root``, defaulting to the run's val data
+root), running the *live* model's own generation twice — once with the real
+static-recon hint, once with its post-VAE latent zeroed (exactly the model's
+trained dropout) — and stacks GT | HD-map | static-recon | generated into one
+captioned strip (see ``panel_labels.label_and_stack_panels``), writing it to
+``{job.path_local}/PairedHintValViz/`` (and Weights & Biases when online).
+
+Design notes:
+  * Runs in ``on_validation_end`` (once per round), NOT per val step: the
+    trainer's val loader is ``DistributedSampler``-sharded, so different DP
+    groups see different clips — filtering/branching on that would desync the
+    CP/FSDP collectives inside ``generate_samples_from_batch`` and deadlock.
+    This callback builds its own *un-sharded* loader instead, so every rank
+    generates the same clips in lockstep; only global rank-0 writes a file.
+  * Fully wrapped in try/except + RNG snapshot/restore, so a viz failure can
+    never interrupt or perturb training.
+  * Generation is expensive — keep ``num_samples`` small.
+
+Curating which scenes get drawn:
+  * ``scene_indices=[0, 5]`` — render exactly those entries of the sorted-uuid
+    val set (take the numbers from ``run_infer_e5.py``'s ``scenes.tsv``).
+  * else ``num_samples`` — the first N.
+  * ``scenes_data_root`` — optionally draw from a directory with the same
+    ``{video,hdmap,static_recon,caption}/<camera>/<uuid>.*`` layout containing
+    only the scenes you want (symlinks fine); indices/N then apply to it.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import random
+
+import numpy as np
+import torch
+
+from omnidreams._src.imaginaire.lazy_config import instantiate
+from omnidreams._src.imaginaire.model import ImaginaireModel
+from omnidreams._src.imaginaire.utils import distributed, log, misc
+from omnidreams._src.imaginaire.utils.callback import Callback
+from omnidreams._src.imaginaire.visualize.video import save_img_or_video
+from omnidreams._src.omnidreams.utils.panel_labels import label_and_stack_panels
+
+HDMAP_KEY = "control_input_hdmap_bbox"
+STATIC_KEY = "control_input_static_recon"
+NUM_CONDITIONAL_FRAMES_KEY = "num_conditional_frames"
+
+
+@contextlib.contextmanager
+def _preserved_rng():
+    """generate_samples_from_batch calls misc.set_random_seed(); snapshot and
+    restore every global RNG so training data order / dropout stay unperturbed."""
+    py_state = random.getstate()
+    np_state = np.random.get_state()
+    torch_state = torch.random.get_rng_state()
+    cuda_states = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+    try:
+        yield
+    finally:
+        random.setstate(py_state)
+        np.random.set_state(np_state)
+        torch.random.set_rng_state(torch_state)
+        if cuda_states is not None:
+            torch.cuda.set_rng_state_all(cuda_states)
+
+
+def _slug(s: str) -> str:
+    return "".join(c if (c.isalnum() or c in "-_") else "_" for c in s)[:40]
+
+
+class PairedHintValViz(Callback):
+    def __init__(
+        self,
+        enabled: bool = True,
+        every_n_validation: int = 1,
+        num_samples: int = 1,
+        num_steps: int = 20,
+        guidance: float = 5.0,
+        shift: float = 5.0,
+        seed: int = 1,
+        num_conditional_frames: int = 1,
+        fps: int = 10,
+        panel_width: int = 640,
+        save_without_static: bool = True,
+        scenes_data_root: str | None = None,
+        scene_indices: list[int] | None = None,
+        save_dir: str = "PairedHintValViz",
+    ):
+        self.enabled = enabled
+        self.every_n_validation = max(1, every_n_validation)
+        self.num_samples = num_samples
+        # explicit indices into the (sorted-uuid) val set — e.g. [0, 5]; wins
+        # over num_samples when set.
+        self.scene_indices = sorted({int(i) for i in scene_indices}) if scene_indices else None
+        self.num_steps = num_steps
+        self.guidance = guidance
+        self.shift = shift
+        self.seed = seed
+        self.num_conditional_frames = num_conditional_frames
+        self.fps = fps
+        self.panel_width = panel_width
+        self.save_without_static = save_without_static
+        self.scenes_data_root = scenes_data_root
+        self.save_dir = save_dir
+
+        self._validation_round = -1
+        self._local_dir: str | None = None
+        self._loader = None
+
+    # ------------------------------------------------------------------ setup
+    def on_train_start(self, model: ImaginaireModel, iteration: int = 0) -> None:
+        if not self.enabled:
+            return
+        self._local_dir = os.path.join(self.config.job.path_local, self.save_dir)
+        if distributed.get_rank() == 0:
+            os.makedirs(self._local_dir, exist_ok=True)
+            log.info(f"PairedHintValViz: writing to {self._local_dir}")
+
+    def on_validation_start(self, model, dataloader_val, iteration: int = 0) -> None:
+        self._validation_round += 1
+
+    # --------------------------------------------------------------- main hook
+    @torch.no_grad()
+    def on_validation_end(self, model: ImaginaireModel, iteration: int = 0) -> None:
+        if not self.enabled or self._validation_round % self.every_n_validation != 0:
+            return
+        try:
+            with _preserved_rng():
+                self._run(model, iteration)
+        except Exception as e:  # never break training over a viz failure
+            log.warning(f"PairedHintValViz: iter {iteration} failed: {e!r}")
+        finally:
+            model.kv_cache1 = None
+            model.kv_cache2 = None
+            torch.cuda.empty_cache()
+
+    def _get_loader(self):
+        """Own, *un-sharded* val loader — every rank iterates the same clips so
+        generate_samples_from_batch's collectives stay in lockstep."""
+        if self._loader is not None:
+            return self._loader
+        kw = dict(is_train=False, num_workers=0, val_holdout_frac=1.0)
+        if self.scenes_data_root:
+            kw["data_root"] = self.scenes_data_root
+        sharded = instantiate(self.config.dataloader_val, **kw)
+        self._loader = torch.utils.data.DataLoader(
+            sharded.dataset, batch_size=1, shuffle=False, sampler=None, num_workers=0
+        )
+        return self._loader
+
+    def _run(self, model: ImaginaireModel, iteration: int) -> None:
+        loader = self._get_loader()
+        if self.scene_indices:
+            wanted = self.scene_indices
+            last = wanted[-1]
+            rendered = 0
+            for i, batch in enumerate(loader):
+                if i > last:
+                    break
+                if i not in wanted:
+                    continue
+                self._render_sample(model, misc.to(batch, device="cuda"), iteration, i)
+                rendered += 1
+            if rendered < len(wanted):
+                log.warning(
+                    f"PairedHintValViz: scene_indices={wanted} but val set only had {rendered} of them"
+                )
+            return
+        for n, batch in enumerate(loader):
+            if n >= self.num_samples:
+                break
+            self._render_sample(model, misc.to(batch, device="cuda"), iteration, n)
+
+    # ------------------------------------------------------------- generation
+    def _prepare(self, model: ImaginaireModel, raw: dict) -> dict:
+        """Clone the raw val batch and attach text embeddings — nothing else.
+
+        Video / hint normalization (uint8 -> [-1, 1]) and VAE encoding are left
+        to ``model.get_data_and_condition`` so they run byte-for-byte the same
+        ops, in the same order, as ``training_step`` / ``validation_step``.
+        """
+        data_batch = {k: (v.clone() if torch.is_tensor(v) else v) for k, v in raw.items()}
+        data_batch[NUM_CONDITIONAL_FRAMES_KEY] = self.num_conditional_frames
+        if (
+            model.config.text_encoder_config is not None
+            and model.config.text_encoder_config.compute_online
+        ):
+            model.inplace_compute_text_embeddings_online(data_batch)
+        return data_batch
+
+    @staticmethod
+    def _pixel_panel(raw: dict, key: str) -> torch.Tensor:
+        """uint8 [0,255] hint clip -> [-1, 1] float, for display only (never
+        fed to the model — the model gets the raw uint8 and normalizes itself)."""
+        return (raw[key].detach().float() / 127.5 - 1.0).clamp(-1.0, 1.0).cpu()
+
+    def _generate(
+        self, model: ImaginaireModel, data_batch: dict, zero_static_latent: bool = False
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        model.kv_cache1 = None
+        model.kv_cache2 = None
+        raw_data, x0, _ = model.get_data_and_condition(data_batch)
+        if zero_static_latent and STATIC_KEY in data_batch:
+            # Reproduce the model's trained static-recon dropout exactly: zero
+            # the post-VAE latent (random_dropout_input multiplies it by 0; the
+            # hint PatchEmbed is bias-free so a zero latent == no signal). NOT a
+            # VAE-encoded black frame, which is a nonzero OOD input.
+            data_batch[STATIC_KEY] = torch.zeros_like(data_batch[STATIC_KEY])
+        sample = model.generate_samples_from_batch(
+            data_batch,
+            guidance=self.guidance,
+            shift=self.shift,
+            state_shape=x0.shape[1:],
+            n_sample=x0.shape[0],
+            seed=self.seed,
+            num_steps=self.num_steps,
+            is_negative_prompt=False,
+            verbose=False,
+        )
+        return model.decode(sample).float().cpu(), raw_data.float().cpu()
+
+    def _render_sample(self, model: ImaginaireModel, raw: dict, iteration: int, sample_idx: int) -> None:
+        prepared = self._prepare(model, raw)
+        hdmap_viz = self._pixel_panel(raw, HDMAP_KEY)
+        static_viz = self._pixel_panel(raw, STATIC_KEY)
+
+        key_list = raw.get("__key__") or []
+        scene = str(key_list[0]) if key_list else "unknown"
+        cap = raw.get("ai_caption", [[""]])
+        cap = cap[0] if cap else ""
+        cap = cap[0] if isinstance(cap, (list, tuple)) and cap else str(cap)
+        caption = (
+            f"iter {iteration} · scene {scene} · cfg={self.guidance} "
+            f"steps={self.num_steps} cond-frames={self.num_conditional_frames}  |  {cap}"
+        ).strip()
+        log.info(f"PairedHintValViz: iter {iteration} sample {sample_idx} scene={scene} prompt={cap[:100]!r}")
+        scene_slug = _slug(scene)
+
+        with_batch = {k: (v.clone() if torch.is_tensor(v) else v) for k, v in prepared.items()}
+        video_with, gt = self._generate(model, with_batch)
+        self._save(
+            [gt, hdmap_viz, static_viz, video_with],
+            ["GT", "HD-map", "static-recon", "generated (HD-map + static-recon)"],
+            caption,
+            iteration,
+            sample_idx,
+            scene_slug,
+            "with_static",
+        )
+
+        if self.save_without_static:
+            without_batch = {k: (v.clone() if torch.is_tensor(v) else v) for k, v in prepared.items()}
+            video_without, _ = self._generate(model, without_batch, zero_static_latent=True)
+            self._save(
+                [gt, hdmap_viz, video_without],
+                ["GT", "HD-map", "generated (HD-map only)"],
+                caption,
+                iteration,
+                sample_idx,
+                scene_slug,
+                "without_static",
+            )
+
+    def _save(self, panels, labels, caption, iteration, sample_idx, scene_slug, variant) -> None:
+        # Global rank-0 only. Every other rank generated its own (identical)
+        # clip for collective symmetry, then discards it here.
+        if distributed.get_rank() != 0:
+            return
+        stacked = label_and_stack_panels(
+            panels, labels, scene_caption=caption, in01=False, panel_width=self.panel_width
+        )
+        os.makedirs(self._local_dir, exist_ok=True)
+        base = os.path.join(
+            self._local_dir, f"iter_{iteration:09d}_s{sample_idx:02d}_{scene_slug}_{variant}"
+        )
+        save_img_or_video(stacked, base, fps=self.fps)
+        log.info(f"PairedHintValViz: saved {base}.mp4")
+
+        if getattr(self.config.job, "wandb_mode", "disabled") == "online":
+            try:
+                import wandb
+
+                if wandb.run is not None:
+                    clip = (stacked.clamp(0, 1) * 255).to(torch.uint8).permute(1, 0, 2, 3).numpy()
+                    wandb.log(
+                        {f"val_viz/{variant}_{scene_slug}": wandb.Video(clip, fps=self.fps, format="mp4")},
+                        step=iteration,
+                    )
+            except Exception as e:
+                log.warning(f"PairedHintValViz: wandb log failed: {e!r}")

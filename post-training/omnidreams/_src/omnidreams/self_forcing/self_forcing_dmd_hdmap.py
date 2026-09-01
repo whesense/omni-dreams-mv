@@ -18,6 +18,12 @@ from omnidreams._src.omnidreams.self_forcing.self_forcing_dmd import (
 
 NUM_CONDITIONAL_FRAMES_KEY: str = "num_conditional_frames"
 
+# Per-hint marker: set once a hint tensor has been VAE-encoded / pixel-shuffled
+# in place, so a second pass over the same batch skips re-processing instead of
+# guessing from the value range (a normalized raw frame and a latent can both
+# fall inside [-1, 1]).
+HINT_PROCESSED_KEY_FMT: str = "{hint_key}_is_hint_encoded"
+
 
 @attrs.define(slots=False)
 class DMDSelfForcingModelHDMapConfig(DMDSelfForcingModelConfig):
@@ -56,22 +62,22 @@ class DMDSelfForcingModelHDMap(DMDSelfForcingModel):
         for hint_key in self.preset_hint_keys:
             assert hint_key in data_batch, f"preset hint key {hint_key} not in data_batch"
 
+            processed_key = HINT_PROCESSED_KEY_FMT.format(hint_key=hint_key)
+            if data_batch.get(processed_key, False):
+                # Already processed on an earlier pass over this same batch.
+                continue
+
             hint_value = data_batch[hint_key]
             if self.hdmap_process_method == "vae_encoding":
-                # ! xuanchir: during inference, we double process the hint value; need to check this again
-                if torch.is_floating_point(hint_value) and not (
-                    torch.all((hint_value >= -1.0001) & (hint_value <= 1.0001))
-                ):
-                    warning_msg = f"Hint value {hint_key} is not in the range [-1, 1]. get data range [{hint_value.min()}, {hint_value.max()}]"
-                    log.warning(warning_msg)
-                else:
-                    control_input = self.process_hint_value(data_batch, hint_key)
-                    data_batch[hint_key] = self.encode(control_input).contiguous().to(**self.tensor_kwargs)
+                control_input = self.process_hint_value(data_batch, hint_key)
+                data_batch[hint_key] = self.encode(control_input).contiguous().to(**self.tensor_kwargs)
+                data_batch[processed_key] = True
 
             elif self.hdmap_process_method == "pixel_shuffle":
                 if hint_value.shape[1] != 3:
                     warning_msg = f"Hint value {hint_key} is shape {hint_value.shape}, no need to pixel shuffle again"
                     log.warning(warning_msg)
+                    data_batch[processed_key] = True
                 else:
                     control_input = self.process_hint_value(data_batch, hint_key)
                     if self.hdmap_selection_mode == "first_frame":
@@ -88,6 +94,7 @@ class DMDSelfForcingModelHDMap(DMDSelfForcingModel):
                         control_input, "b c t (h h8) (w w8) -> b (c h8 w8) t h w", h8=8, w8=8
                     )
                     data_batch[hint_key] = control_input_down.contiguous().to(**self.tensor_kwargs)
+                    data_batch[processed_key] = True
             else:
                 raise ValueError(f"Invalid hdmap process method: {self.hdmap_process_method}")
 

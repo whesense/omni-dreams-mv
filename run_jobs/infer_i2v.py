@@ -16,6 +16,7 @@ from omnidreams._src.omnidreams.inference.inference_i2v import (
     NUM_CONDITIONAL_FRAMES_KEY,
     _DEFAULT_NEGATIVE_PROMPT,
 )
+from omnidreams._src.omnidreams.utils.panel_labels import label_and_stack_panels
 from omnidreams._src.omnidreams.utils.model_loader import (
     load_model_from_checkpoint,
     load_model_state_dict_from_checkpoint,
@@ -189,6 +190,13 @@ def parse_arguments() -> tuple[argparse.Namespace, list[str]]:
         action="store_true",
         help="Run on dataloader_train batches (set data_root via Hydra overrides after --)",
     )
+    parser.add_argument(
+        "--panel_width",
+        type=int,
+        default=512,
+        help="With --compare_static_recon: per-panel width in the labeled strip "
+        "(keeps the 5-panel row under the H.264 max frame width).",
+    )
     parser.add_argument("--save_root", type=str, default="results/causal_i2v", help="Output directory")
     parser.add_argument("--max_samples", type=int, default=1, help="Maximum number of samples to generate")
     parser.add_argument(
@@ -210,6 +218,14 @@ def parse_arguments() -> tuple[argparse.Namespace, list[str]]:
         "--sample_index to process (e.g. 20 to scan the first 20 scenes for the right one)",
     )
     parser.add_argument(
+        "--sample_indices",
+        type=int,
+        nargs="+",
+        default=None,
+        help="With --compare_static_recon: render exactly these dataloader indices "
+        "(e.g. --sample_indices 0 5). Overrides --sample_index / --num_compare_samples.",
+    )
+    parser.add_argument(
         "--compare_static_recon",
         action="store_true",
         help="Ignore --max_samples; instead take --num_compare_samples consecutive samples "
@@ -224,14 +240,44 @@ def parse_arguments() -> tuple[argparse.Namespace, list[str]]:
     return args, unknown
 
 
-def _to01(x: torch.Tensor) -> torch.Tensor:
-    """Normalize a (B,C,T,H,W) or (C,T,H,W) tensor to [0,1] float, dropping any batch dim."""
-    x = x.detach().cpu()
+def _pixel_to_pm1(x: torch.Tensor) -> torch.Tensor:
+    """(B,C,T,H,W)/(C,T,H,W) clip -> [-1,1] float. uint8 [0,255] is rescaled;
+    float input is assumed already in [-1,1] (what generate_from_batch returns)."""
     is_uint8 = x.dtype == torch.uint8
-    x = x.float()
+    x = x.detach().cpu().float()
     if x.ndim == 5:
         x = x[0]
-    return x.div(255.0) if is_uint8 else ((x + 1.0) / 2.0).clamp(0, 1)
+    if is_uint8:
+        x = x / 127.5 - 1.0
+    return x.clamp(-1.0, 1.0)
+
+
+def _scene_and_prompt(target_batch: dict) -> tuple[str, str]:
+    key_list = target_batch.get("__key__") or []
+    scene = str(key_list[0]) if key_list else "unknown"
+    cap = target_batch.get("ai_caption", [[""]])
+    cap = cap[0] if cap else ""
+    cap = cap[0] if isinstance(cap, (list, tuple)) and cap else str(cap)
+    return scene, cap
+
+
+def _compare_scene_caption(target_batch: dict, idx: int, args) -> str:
+    scene, cap = _scene_and_prompt(target_batch)
+    return (
+        f"sample {idx:03d} · scene {scene} · cfg={args.guidance} "
+        f"steps={args.num_steps} cond-frames={args.num_conditional_frames}  |  {cap}"
+    ).strip()
+
+
+def _append_scene_manifest(save_root: str, idx: int, scene: str, prompt: str, filename: str) -> None:
+    """One TSV row per rendered sample — scan this to pick scenes for the
+    in-training viz callback (columns: idx  scene  file  prompt)."""
+    path = os.path.join(save_root, "scenes.tsv")
+    new = not os.path.exists(path)
+    with open(path, "a", encoding="utf-8") as f:
+        if new:
+            f.write("idx\tscene\tfile\tprompt\n")
+        f.write(f"{idx}\t{scene}\t{filename}\t{prompt.replace(chr(9), ' ').replace(chr(10), ' ')}\n")
 
 
 def _compare_one_sample(i2v_cli, idx: int, target_batch: dict, args, rank0: bool) -> None:
@@ -240,6 +286,9 @@ def _compare_one_sample(i2v_cli, idx: int, target_batch: dict, args, rank0: bool
     if "control_input_static_recon" not in target_batch:
         log.warning(f"[compare_static_recon] sample {idx}: no control_input_static_recon in batch, skipping")
         return
+
+    scene, prompt = _scene_and_prompt(target_batch)
+    log.info(f"[compare_static_recon] idx={idx}  scene={scene}  prompt={prompt[:100]!r}", rank0_only=True)
 
     gen_kwargs = dict(
         guidance=args.guidance,
@@ -259,52 +308,73 @@ def _compare_one_sample(i2v_cli, idx: int, target_batch: dict, args, rank0: bool
     log.info(f"[compare_static_recon] sample {idx}: generating WITH static_recon")
     video_with = i2v_cli.generate_from_batch(batch_with, **gen_kwargs)
 
+    # "Without": zero the static-recon *latent* after VAE-encoding (== the model's
+    # trained dropout; the hint PatchEmbed is bias-free so a zero latent means no
+    # signal). NOT a VAE-encoded black frame, which is a nonzero OOD input.
     batch_without = copy.deepcopy(target_batch)
     batch_without[NUM_CONDITIONAL_FRAMES_KEY] = args.num_conditional_frames
-    # Zero the raw hint (matches how conditioner.control_input_static_recon.dropout_rate
-    # ablates it during training) rather than dropping the key entirely — the model
-    # architecture always expects this hint to be present when hint_channels configures it.
-    batch_without["control_input_static_recon"] = torch.zeros_like(batch_without["control_input_static_recon"])
     i2v_cli.clear_cache()
     log.info(f"[compare_static_recon] sample {idx}: generating WITHOUT static_recon")
-    video_without = i2v_cli.generate_from_batch(batch_without, **gen_kwargs)
+    video_without = i2v_cli.generate_from_batch(
+        batch_without, zero_static_recon_latent=True, **gen_kwargs
+    )
 
     if not rank0:
         return
 
-    tensors = [_to01(video_with), _to01(video_without)]
+    panels, labels = [], []
     gt_video = target_batch.get("video")
     if torch.is_tensor(gt_video):
-        tensors.insert(0, _to01(gt_video))
+        panels.append(_pixel_to_pm1(gt_video))
+        labels.append("GT")
+    if torch.is_tensor(target_batch.get("control_input_hdmap_bbox")):
+        panels.append(_pixel_to_pm1(target_batch["control_input_hdmap_bbox"]))
+        labels.append("HD-map")
+    panels.append(_pixel_to_pm1(target_batch["control_input_static_recon"]))
+    labels.append("static-recon")
+    panels.append(_pixel_to_pm1(video_with))
+    labels.append("generated (HD-map + static-recon)")
+    panels.append(_pixel_to_pm1(video_without))
+    labels.append("generated (HD-map only)")
 
-    min_t = min(t.shape[1] for t in tensors)
-    tensors = [t[:, :min_t] for t in tensors]
-    stacked = torch.cat(tensors, dim=2)  # (C,T,H,W) -> stack along H: gt / with / without, top to bottom
+    stacked = label_and_stack_panels(
+        panels,
+        labels,
+        scene_caption=_compare_scene_caption(target_batch, idx, args),
+        in01=False,
+        panel_width=args.panel_width,
+    )
 
-    save_name = f"compare_static_recon_sample{idx}"
+    scene_slug = "".join(c if (c.isalnum() or c in "-_") else "_" for c in scene)[:40]
+    save_name = f"compare_{idx:03d}_{scene_slug}"
     save_img_or_video(stacked, f"{args.save_root}/{save_name}", fps=args.fps)
-    log.info(f"[compare_static_recon] sample {idx}: saved gt+with+without to {args.save_root}/{save_name}")
+    _append_scene_manifest(args.save_root, idx, scene, prompt, f"{save_name}.mp4")
+    log.info(f"[compare_static_recon] idx={idx} scene={scene}: saved {args.save_root}/{save_name}.mp4")
 
 
 def _run_compare_static_recon(i2v_cli, dataloader, args, rank0: bool) -> None:
-    start = args.sample_index
-    end = start + args.num_compare_samples
+    if args.sample_indices:
+        wanted = sorted(set(args.sample_indices))
+        want_n = len(wanted)
+    else:
+        wanted = list(range(args.sample_index, args.sample_index + args.num_compare_samples))
+        want_n = args.num_compare_samples
+    last = wanted[-1]
     n_done = 0
     for i, batch in enumerate(dataloader):  # type: ignore[arg-type]
-        if i < start:
-            continue
-        if i >= end:
+        if i > last:
             break
+        if i not in wanted:
+            continue
         _compare_one_sample(i2v_cli, i, batch, args, rank0)
         n_done += 1
     if n_done == 0:
         raise RuntimeError(
-            f"sample_index={start} not found (dataloader exhausted before reaching it — fewer samples than that)"
+            f"none of {wanted} found (dataloader exhausted before reaching them — fewer samples than that)"
         )
-    if n_done < args.num_compare_samples:
+    if n_done < want_n:
         log.warning(
-            f"[compare_static_recon] requested {args.num_compare_samples} samples starting at {start}, "
-            f"but dataloader only had {n_done}"
+            f"[compare_static_recon] requested {wanted}, but dataloader only had {n_done} of them"
         )
 
 

@@ -264,6 +264,25 @@ RUN_VALIDATION="trainer.run_validation=true"
 RUN_VALIDATION_ON_START="trainer.run_validation_on_start=true"
 VALIDATION_ITER="trainer.validation_iter=${SAVE_ITER_VALUE}"
 MAX_VAL_ITER="trainer.max_val_iter=50"
+# EXPERIMENT=4/5: labeled GT|hdmap|static-recon|generated viz once per validation
+# round (PairedHintValViz callback, wired in release.py).
+#   VIZ_IDX="0 5"  -> draw exactly those entries of the sorted-uuid val set
+#                     (numbers from run_infer_e5.py's scenes.tsv `idx` column)
+#   VIZ_N=2        -> else: first N of the val set
+#   VIZ_SCENES=/abs/dir -> optional curated {video,hdmap,static_recon,caption}/
+#                          <cam>/<uuid>.* dir (symlinks fine); idx/N apply to it
+#   VIZ_ENABLED=false -> turn it off
+VIZ_ENABLED="${VIZ_ENABLED:-true}"
+VIZ_N="${VIZ_N:-1}"
+VIZ_IDX="${VIZ_IDX:-}"
+VIZ_SCENES="${VIZ_SCENES:-}"
+VIZ_ARGS=("trainer.callbacks.paired_hint_val_viz.enabled=${VIZ_ENABLED}")
+if [[ -n "${VIZ_IDX}" ]]; then
+  VIZ_ARGS+=("trainer.callbacks.paired_hint_val_viz.scene_indices=[$(echo "${VIZ_IDX}" | tr ' ' ',')]")
+else
+  VIZ_ARGS+=("trainer.callbacks.paired_hint_val_viz.num_samples=${VIZ_N}")
+fi
+[[ -n "${VIZ_SCENES}" ]] && VIZ_ARGS+=("trainer.callbacks.paired_hint_val_viz.scenes_data_root=${VIZ_SCENES}")
 
 echo "[$(hostname)] starting torchrun: experiment=${EXPERIMENT}, args=${TORCHRUN_ARGS[*]}"
 
@@ -312,6 +331,7 @@ case "${EXPERIMENT}" in
       model.config.fsdp_shard_size=8 \
       model_parallel.context_parallel_size=8 \
       "${DROPOUT_RATE}" \
+      "${VIZ_ARGS[@]}" \
       "${RUN_VALIDATION}" "${RUN_VALIDATION_ON_START}" "${VALIDATION_ITER}" "${MAX_VAL_ITER}" \
       "${DATA_ROOT}" "${VAL_DATA_ROOT}" "${VAL_HOLDOUT_FRAC}" "${TRAIN_HOLDOUT_FRAC}" "${RESOLUTION}" "${VAL_RESOLUTION}" "${FPS_DOWNSAMPLE}" "${REPEAT}" "${MAX_ITER}" "${SAVE_ITER}" "${CYCLE_LENGTHS}" "$@"
     ;;
@@ -335,6 +355,7 @@ case "${EXPERIMENT}" in
       model.config.fsdp_shard_size=8 \
       model_parallel.context_parallel_size=8 \
       "${DROPOUT_RATE}" \
+      "${VIZ_ARGS[@]}" \
       "${RUN_VALIDATION}" "${RUN_VALIDATION_ON_START}" "${VALIDATION_ITER}" "${MAX_VAL_ITER}" \
       "${DATA_ROOT}" "${VAL_DATA_ROOT}" "${VAL_HOLDOUT_FRAC}" "${TRAIN_HOLDOUT_FRAC}" "${RESOLUTION}" "${VAL_RESOLUTION}" "${FPS_DOWNSAMPLE}" "${REPEAT}" "${MAX_ITER}" "${SAVE_ITER}" "${CYCLE_LENGTHS}" "$@"
     ;;

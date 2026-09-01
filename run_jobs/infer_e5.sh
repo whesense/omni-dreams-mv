@@ -133,8 +133,21 @@ echo "[$(hostname)] save_root=${SAVE_ROOT}"
 # `--` below — infer_i2v.py's own argparse, not Hydra.
 SAMPLE_INDEX="${SAMPLE_INDEX:-0}"
 NUM_COMPARE_SAMPLES="${NUM_COMPARE_SAMPLES:-20}"
+# SAMPLE_INDICES="0 5" -> render exactly those dataloader indices (overrides
+# SAMPLE_INDEX / NUM_COMPARE_SAMPLES). Use once you've picked from scenes.tsv.
+SAMPLE_INDICES="${SAMPLE_INDICES:-}"
 COMPARE_STATIC_RECON="${COMPARE_STATIC_RECON:-1}"
-COMPARE_ARGS=(--sample_index "${SAMPLE_INDEX}" --num_compare_samples "${NUM_COMPARE_SAMPLES}")
+# Per-panel width in the labeled 5-column strip (GT | HD-map | static-recon |
+# gen w/ static | gen hdmap-only). 512 keeps the row well under the H.264 max
+# frame width; raise for more detail if your ffmpeg build allows wider frames.
+PANEL_WIDTH="${PANEL_WIDTH:-512}"
+COMPARE_ARGS=(--panel_width "${PANEL_WIDTH}")
+if [[ -n "${SAMPLE_INDICES}" ]]; then
+  # shellcheck disable=SC2206
+  COMPARE_ARGS+=(--sample_indices ${SAMPLE_INDICES})
+else
+  COMPARE_ARGS+=(--sample_index "${SAMPLE_INDEX}" --num_compare_samples "${NUM_COMPARE_SAMPLES}")
+fi
 if [[ "${COMPARE_STATIC_RECON}" == "1" ]]; then
   COMPARE_ARGS+=(--compare_static_recon)
 fi

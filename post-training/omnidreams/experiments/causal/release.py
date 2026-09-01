@@ -24,6 +24,35 @@ register_checkpoints()
 
 from omnidreams._src.imaginaire.lazy_config import LazyDict
 
+# In-training validation viz: labeled GT | HD-map | static-recon | generated
+# comparison clips (impl: omnidreams/_src/omnidreams/callbacks/paired_hint_val_viz.py).
+# Referenced by _target_ string so this module stays free of heavy imports; the
+# class is resolved when the trainer builds its callbacks. Generation is costly.
+# Common CLI overrides:
+#   trainer.callbacks.paired_hint_val_viz.enabled=false          # turn off
+#   trainer.callbacks.paired_hint_val_viz.scene_indices=[0,5]    # draw exactly
+#       # these entries of the (sorted-uuid) val set — pick from run_infer_e5.py's
+#       # scenes.tsv `idx` column; wins over num_samples
+#   trainer.callbacks.paired_hint_val_viz.num_samples=4          # else: first N
+#   trainer.callbacks.paired_hint_val_viz.every_n_validation=5   # less often
+#   trainer.callbacks.paired_hint_val_viz.scenes_data_root=/abs/path/to/val_subset
+#       # optional: draw from a curated {video,hdmap,static_recon,caption}/<cam>/
+#       # <uuid>.* dir instead of the run's val set (indices/N apply to it)
+_PAIRED_HINT_VAL_VIZ = dict(
+    _target_="omnidreams._src.omnidreams.callbacks.paired_hint_val_viz.PairedHintValViz",
+    enabled=True,
+    every_n_validation=1,
+    num_samples=1,
+    scene_indices=None,
+    num_steps=20,
+    guidance=5.0,
+    shift=5.0,
+    fps=10,
+    panel_width=640,
+    save_without_static=True,
+    scenes_data_root=None,
+)
+
 """
 Mid-training experiments mirroring the SV ancestry's L1b (189-frame teacher) and L2a
 (16N causal student-init / chunk2) — both resume from local consolidated `.pt`
@@ -267,9 +296,13 @@ TEACHER_COSMOS2_2B_HDMAP_VAE: LazyDict = LazyDict(
 )
 
 
-# L2a parallel + a second additive static-recon hint branch alongside hdmap
-# (both hints VAE-encoded through the same tokenizer, summed independently
-# into the DiT token stream; see CosmosCausalHdmapDiT.hint_channels).
+# L2a parallel + a second static-recon hint branch alongside hdmap. Both hints
+# are VAE-encoded through the same tokenizer as RGB. The hdmap branch keeps the
+# legacy `additional_patch_embedding` (loaded from the L2a checkpoint, summed in
+# directly); static_recon is a separate, always zero-initialised
+# `additional_hint_patch_embeddings` branch (ControlNet zero-conv) — a strict
+# no-op at load time that learns its own scale during training. See
+# CosmosCausalHdmapDiT.
 COSMOS2_2B_DF_HDMAP_STATIC_RECON_VAE_CHUNK2: LazyDict = LazyDict(
     dict(
         defaults=[
@@ -376,6 +409,7 @@ COSMOS2_2B_DF_HDMAP_STATIC_RECON_VAE_CHUNK2: LazyDict = LazyDict(
             callbacks=dict(
                 grad_clip=dict(clip_norm=0.1),
                 iter_speed=dict(hit_thres=100),
+                paired_hint_val_viz=_PAIRED_HINT_VAL_VIZ,
             ),
         ),
         dataloader_train=dict(
@@ -418,7 +452,8 @@ COSMOS2_2B_DF_HDMAP_STATIC_RECON_VAE_CHUNK2: LazyDict = LazyDict(
 )
 
 
-# L1b parallel + the same second additive static-recon hint branch as above.
+# L1b parallel + the same second (always zero-initialised) static-recon hint
+# branch as COSMOS2_2B_DF_HDMAP_STATIC_RECON_VAE_CHUNK2 above.
 TEACHER_COSMOS2_2B_HDMAP_STATIC_RECON_VAE: LazyDict = LazyDict(
     dict(
         defaults=[
@@ -519,6 +554,7 @@ TEACHER_COSMOS2_2B_HDMAP_STATIC_RECON_VAE: LazyDict = LazyDict(
             callbacks=dict(
                 grad_clip=dict(clip_norm=0.1),
                 iter_speed=dict(hit_thres=100),
+                paired_hint_val_viz=_PAIRED_HINT_VAL_VIZ,
             ),
             run_validation=True,
             run_validation_on_start=True,

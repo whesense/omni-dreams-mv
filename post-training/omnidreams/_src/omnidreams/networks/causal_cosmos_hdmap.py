@@ -24,13 +24,25 @@ from omnidreams._src.omnidreams.networks.causal_cosmos import (
 )
 
 
+# The legacy hdmap branch keeps this exact module name (`additional_patch_embedding`)
+# and its `additional_init_method` behaviour, so weights trained before multi-hint
+# support keep loading by key from existing (`.pt` and DCP) checkpoints. Any *other*
+# hint modality is added as a separate branch under
+# `additional_hint_patch_embeddings[<key>]` that is *always* zero-initialised
+# (ControlNet zero-conv): on a model resumed from an hdmap-only checkpoint the new
+# branch's weights are absent, stay zero, and contribute exactly nothing — it
+# neither perturbs the pretrained residual stream nor inflates its variance — then
+# learns its own scale gradually during training.
+_LEGACY_HINT_KEY = "control_input_hdmap_bbox"
+
+
 class CosmosCausalHdmapDiT(CosmosCausalDiT):
     """
     CosmosCausalDiT with additional hint-conditioning branch support.
 
-    Adds one additional patch embedding per hint modality (e.g. hdmap/bbox,
-    static_recon), keyed by hint name, each summed into the main video
-    embedding independently.
+    The legacy hdmap/bbox branch (``additional_patch_embedding``) is summed in
+    directly. Every other configured hint modality (e.g. ``static_recon``) gets
+    its own zero-initialised patch embedding in ``additional_hint_patch_embeddings``.
     """
 
     def __init__(
@@ -46,16 +58,27 @@ class CosmosCausalHdmapDiT(CosmosCausalDiT):
         # Back-compat: single-hint callers configure via additional_concat_ch
         # (keeps existing hdmap-only experiment configs unchanged).
         if hint_channels is None:
-            hint_channels = {"control_input_hdmap_bbox": additional_concat_ch}
-        self.hint_channels = {k: v for k, v in hint_channels.items() if v}
-        self.additional_concat_ch = additional_concat_ch  # back-compat attr
-        self.additional_init_method = additional_init_method
+            hint_channels = {_LEGACY_HINT_KEY: additional_concat_ch}
+        hint_channels = {k: v for k, v in hint_channels.items() if v}
+        hdmap_ch = hint_channels.pop(_LEGACY_HINT_KEY, 0)
+        self.extra_hint_channels = dict(hint_channels)
 
-        if self.hint_channels:
+        self.additional_concat_ch = hdmap_ch  # back-compat attr (hdmap ch width)
+        self.additional_init_method = additional_init_method
+        if hdmap_ch:
             assert additional_init_method in ("random_init", "zero_init"), (
                 "only support random_init or zero_init for additional_concat_ch"
             )
-        self.additional_patch_embeddings = nn.ModuleDict(
+            self.additional_patch_embedding = PatchEmbed(
+                spatial_patch_size=self.patch_spatial,
+                temporal_patch_size=self.patch_temporal,
+                in_channels=hdmap_ch,
+                out_channels=self.model_channels,
+            )
+
+        # Extra hint branches: always zero-initialised (ControlNet zero-conv), so
+        # the branch is a strict no-op until it learns its own weights.
+        self.additional_hint_patch_embeddings = nn.ModuleDict(
             {
                 hint_key: PatchEmbed(
                     spatial_patch_size=self.patch_spatial,
@@ -63,7 +86,7 @@ class CosmosCausalHdmapDiT(CosmosCausalDiT):
                     in_channels=ch,
                     out_channels=self.model_channels,
                 )
-                for hint_key, ch in self.hint_channels.items()
+                for hint_key, ch in self.extra_hint_channels.items()
             }
         )
         self._init_additional_patch_embeddings()
@@ -75,25 +98,30 @@ class CosmosCausalHdmapDiT(CosmosCausalDiT):
     def _init_additional_patch_embeddings(self) -> None:
         # hasattr guard: the base CosmosCausalDiT.__init__ calls
         # self.init_weights() (causal_cosmos.py) before this subclass's
-        # __init__ has set self.hint_channels (assigned after
-        # super().__init__() returns) — that first, premature call must
-        # no-op rather than AttributeError.
-        if not getattr(self, "hint_channels", None):
+        # __init__ has created the modules below — that first, premature call
+        # must no-op rather than AttributeError.
+        if not hasattr(self, "additional_hint_patch_embeddings"):
             return
-        if self.additional_init_method == "random_init":
-            for embed in self.additional_patch_embeddings.values():
-                embed.init_weights()
-        else:  # zero_init
-            self._zero_init_additional_patch_embedding()
+        if getattr(self, "additional_patch_embedding", None) is not None:
+            if self.additional_init_method == "random_init":
+                self.additional_patch_embedding.init_weights()
+            else:  # zero_init
+                self._zero_init_module(self.additional_patch_embedding)
+        for embed in self.additional_hint_patch_embeddings.values():
+            self._zero_init_module(embed)
+
+    @staticmethod
+    def _zero_init_module(module: nn.Module) -> None:
+        """Zero initialize a patch-embedding branch's weights."""
+        for m in module.modules():
+            if isinstance(m, (nn.Linear, nn.Conv2d, nn.Conv3d)):
+                nn.init.zeros_(m.weight)
+                if m.bias is not None:
+                    nn.init.zeros_(m.bias)
 
     def _zero_init_additional_patch_embedding(self) -> None:
-        """Zero initialize all additional patch embedding branches' weights."""
-        for embed in self.additional_patch_embeddings.values():
-            for module in embed.modules():
-                if isinstance(module, (nn.Linear, nn.Conv2d, nn.Conv3d)):
-                    nn.init.zeros_(module.weight)
-                    if module.bias is not None:
-                        nn.init.zeros_(module.bias)
+        if getattr(self, "additional_patch_embedding", None) is not None:
+            self._zero_init_module(self.additional_patch_embedding)
 
     def _add_hint_embeddings(
         self,
@@ -101,16 +129,18 @@ class CosmosCausalHdmapDiT(CosmosCausalDiT):
         control_input_hdmap_bbox: torch.Tensor | None,
         control_input_static_recon: torch.Tensor | None,
     ) -> torch.Tensor:
-        """Sum in each configured hint branch's patch embedding."""
-        if not self.hint_channels:
-            return x_B_T_H_W_D
+        """Sum in the hdmap branch, then each zero-init extra hint branch."""
         hint_values = {
             "control_input_hdmap_bbox": control_input_hdmap_bbox,
             "control_input_static_recon": control_input_static_recon,
         }
-        for hint_key, embed in self.additional_patch_embeddings.items():
+        if getattr(self, "additional_patch_embedding", None) is not None:
+            hint_value = hint_values["control_input_hdmap_bbox"]
+            assert hint_value is not None, "control_input_hdmap_bbox must be provided when the hdmap branch is enabled"
+            x_B_T_H_W_D = x_B_T_H_W_D + self.additional_patch_embedding(hint_value)
+        for hint_key, embed in self.additional_hint_patch_embeddings.items():
             hint_value = hint_values.get(hint_key)
-            assert hint_value is not None, f"{hint_key} must be provided since hint_channels includes it"
+            assert hint_value is not None, f"{hint_key} must be provided since it is a configured hint branch"
             x_B_T_H_W_D = x_B_T_H_W_D + embed(hint_value)
         return x_B_T_H_W_D
 
@@ -577,6 +607,8 @@ class CosmosCausalHdmapDiT(CosmosCausalDiT):
         """Apply FSDP sharding to model components."""
         super().fully_shard(mesh, **fsdp_kwargs)
 
-        # Shard each hint branch's patch embedding
-        for embed in self.additional_patch_embeddings.values():
+        # Shard each hint branch's patch embedding.
+        if getattr(self, "additional_patch_embedding", None) is not None:
+            fully_shard(self.additional_patch_embedding, mesh=mesh, reshard_after_forward=True, **fsdp_kwargs)
+        for embed in self.additional_hint_patch_embeddings.values():
             fully_shard(embed, mesh=mesh, reshard_after_forward=True, **fsdp_kwargs)

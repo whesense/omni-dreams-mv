@@ -543,6 +543,7 @@ class CausalJointCosmosModel(Text2WorldModelRectifiedFlow):
                 x0_B_C_T_H_W, condition, epsilon_B_C_T_H_W, t_B_T
             )
             if not self.config.split_cp_in_model:
+                assert x0_B_C_T_H_W.shape[2] == num_frames, "x0_B_C_T_H_W shape should be the same as before broadcast"
                 assert t_B_T.shape[1] == num_frames, "t_B_T shape should be the same as before broadcast"
 
             timesteps_B_T = self.rectified_flow.get_discrete_timestamp(t_B_T, self.flow_matching_kwargs)

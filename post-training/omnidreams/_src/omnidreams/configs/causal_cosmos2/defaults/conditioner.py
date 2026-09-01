@@ -188,12 +188,16 @@ MultiViewCausalConditionerPerViewDropoutHdmapConfig: LazyDict = L(MultiViewCausa
 )
 
 # Same as MultiViewCausalConditionerPerViewDropoutHdmapConfig, plus the static_recon hint.
+# deepcopy so the spread does not alias `_target_` / the nested attr nodes of the
+# base LazyDict (mutating one config later would otherwise touch the other).
+# static_recon uses a non-zero dropout_rate (unlike the always-on hdmap hint) so
+# the model also learns a usable static_recon-free mode for CFG / ablation.
 MultiViewCausalConditionerPerViewDropoutHdmapStaticReconConfig: LazyDict = L(MultiViewCausalConditioner)(
-    **MultiViewCausalConditionerPerViewDropoutHdmapConfig,
+    **copy.deepcopy(MultiViewCausalConditionerPerViewDropoutHdmapConfig),
     control_input_static_recon=L(ReMapkey)(
         input_key="control_input_static_recon",
         output_key="control_input_static_recon",
-        dropout_rate=0.0,
+        dropout_rate=0.2,
         dtype=None,
     ),
 )

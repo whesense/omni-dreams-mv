@@ -18,28 +18,24 @@
 view_chunk2_t24_hdmap_static_recon_vae`) checkpoint on a validation split.
 
 For each validation clip this renders two side-by-side comparison videos
-using the SAME checkpoint:
+using the SAME checkpoint, each panel labeled with a header and the row
+captioned with the scene id + prompt:
 
-  - ``sample_XXX_with_static.mp4``    = GT | hdmap | static_recon | generated
-    (generated with full conditioning: hdmap + static_recon, as trained)
-  - ``sample_XXX_without_static.mp4`` = GT | hdmap | generated
-    (generated with the static_recon hint replaced by a blank/black video,
-    i.e. no static-recon signal)
+  - ``sample_XXX_with_static.mp4``    = GT | HD-map | static-recon |
+    generated (HD-map + static-recon)  (full conditioning, as trained)
+  - ``sample_XXX_without_static.mp4`` = GT | HD-map | generated (HD-map only)
+    (static-recon signal removed exactly the way training removed it)
 
-The "without" variant does NOT try to bit-exactly replay the trained
-Bernoulli dropout (``model.config.conditioner.control_input_static_recon.
-dropout_rate=0.2``, see launch_av2_mpi.sh / hdmap_cond.md), which zeroes the
-hint's *post-VAE latent*. Doing that here would require excluding
-``control_input_static_recon`` from ``model.preset_hint_keys``, but that
-list is also what ``CausalJointCosmosModelHdmap.get_velocity_fn_from_batch``
-uses to decide which condition tensors get sliced to the current rollout
-chunk during causal/KV-cached generation (see joint_causal_cosmos_model_
-hdmap.py) -- excluding the key there leaves it at full clip length while
-the video chunk shrinks, which shape-mismatches inside the network's hint
-PatchEmbed partway through generation. Feeding a blank pixel video through
-the model's normal per-hint VAE-encode + chunk-slicing path sidesteps that
-entirely (blank input, real code path) at the cost of not being pixel-
-identical to what the model saw 20% of the time in training.
+The "without" variant zeroes the static-recon *post-VAE latent* after
+encoding -- this is what the model's trained 20% dropout does
+(``AbstractEmbModel.random_dropout_input`` multiplies the conditioner
+tensor by 0; the hint ``PatchEmbed`` has ``bias=False``, so a zero latent
+contributes exactly nothing). ``control_input_static_recon`` stays in
+``model.preset_hint_keys`` so the per-rollout-chunk slicing in
+``CausalJointCosmosModelHdmap.get_velocity_fn_from_batch`` still lines up;
+only the tensor's *values* are zeroed, its shape is untouched. (An earlier
+version fed a VAE-encoded black frame here -- a nonzero, out-of-distribution
+signal the model never saw as "no static".)
 
 This is a thin, sample-layer wrapper around the vendored
 ``omnidreams._src.omnidreams.inference.inference_mv.I2VInference`` -- the
@@ -85,6 +81,7 @@ from omnidreams._src.omnidreams.inference.inference_mv import (
     to_with_skip_tensor,
 )
 from omnidreams._src.omnidreams.utils.model_loader import load_model_from_checkpoint
+from omnidreams._src.omnidreams.utils.panel_labels import label_and_stack_panels
 
 HDMAP_KEY = "control_input_hdmap_bbox"
 STATIC_KEY = "control_input_static_recon"
@@ -268,15 +265,20 @@ class StaticReconAblationInference(I2VInference):
         num_steps: int,
         shift: float,
         use_negative_prompt: bool,
+        zero_static_latent: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run get_data_and_condition + generation once. Both hint keys stay
         in ``model.preset_hint_keys`` and go through the normal VAE-encode +
-        per-chunk-slice path regardless of variant -- see module docstring
-        for why the "without static" variant feeds a blank video through
-        that same path rather than special-casing the key out of it.
+        per-chunk-slice path. ``zero_static_latent`` zeroes the static-recon
+        *latent* after encoding (see generate_pair) -- this reproduces the
+        model's trained dropout exactly (random_dropout_input multiplies the
+        conditioner tensor by 0; the hint PatchEmbed has bias=False, so a zero
+        latent contributes nothing), unlike a VAE-encoded black frame.
         """
         self.clear_cache()
         raw_data, x0, _ = self.model.get_data_and_condition(data_batch)
+        if zero_static_latent and STATIC_KEY in data_batch:
+            data_batch[STATIC_KEY] = torch.zeros_like(data_batch[STATIC_KEY])
         with torch.no_grad():
             sample = self.model.generate_samples_from_batch(
                 data_batch,
@@ -314,14 +316,14 @@ class StaticReconAblationInference(I2VInference):
             batch_with, guidance, seed, num_steps, shift, use_negative_prompt
         )
 
-        # "Without" variant: blank/black pixel video in place of the real
-        # static-recon clip, still normalized to [-1, 1] like a real hint so
-        # it flows through the model's normal per-hint VAE-encode path (see
-        # module docstring for why we don't zero the post-VAE latent here).
+        # "Without" variant: zero the static-recon *latent* (post-VAE), which
+        # is exactly what the model's trained 20% dropout does. Feeding a
+        # VAE-encoded black frame instead would be a nonzero, OOD signal the
+        # model never saw as "no static".
         batch_without = _clone_batch(prepared)
-        batch_without[STATIC_KEY] = torch.full_like(batch_without[STATIC_KEY], -1.0)
         video_without, _ = self._run_variant(
-            batch_without, guidance, seed, num_steps, shift, use_negative_prompt
+            batch_without, guidance, seed, num_steps, shift, use_negative_prompt,
+            zero_static_latent=True,
         )
 
         return {
@@ -333,13 +335,33 @@ class StaticReconAblationInference(I2VInference):
         }
 
 
-def _save_panels(panels: list[torch.Tensor], save_fp_wo_ext: str, fps: int) -> None:
-    """panels: list of [B, C, T, H, W] tensors in [-1, 1]; saved side by
-    side (concatenated along width) as a single video."""
-    stacked = torch.cat([p.float().clamp(-1, 1) for p in panels], dim=-1)
-    stacked = (stacked + 1.0) / 2.0
-    save_img_or_video(stacked[0], save_fp_wo_ext, fps=fps)
+def _save_panels(
+    panels: list[torch.Tensor],
+    labels: list[str],
+    save_fp_wo_ext: str,
+    fps: int,
+    scene_caption: str = "",
+    panel_width: int | None = None,
+) -> None:
+    """panels: list of [B, C, T, H, W] tensors in [-1, 1]; saved side by side
+    with a header label above each panel and ``scene_caption`` under the row."""
+    stacked = label_and_stack_panels(
+        panels, labels, scene_caption=scene_caption, in01=False, panel_width=panel_width
+    )
+    save_img_or_video(stacked, save_fp_wo_ext, fps=fps)
     log.info(f"Saved {save_fp_wo_ext}.mp4", rank0_only=True)
+
+
+def _scene_caption(batch: dict, sample_idx: int, args: argparse.Namespace) -> str:
+    key_list = batch.get("__key__") or []
+    key = key_list[0] if key_list else "?"
+    cap_raw = batch.get("ai_caption", [[""]])
+    cap_raw = cap_raw[0] if cap_raw else ""
+    cap_txt = cap_raw[0] if isinstance(cap_raw, (list, tuple)) and cap_raw else str(cap_raw)
+    return (
+        f"sample {sample_idx:03d} · scene {key} · cfg={args.guidance} "
+        f"steps={args.num_steps} cond-frames={args.num_conditional_frames}  |  {cap_txt}"
+    ).strip()
 
 
 def parse_arguments() -> argparse.Namespace:
@@ -380,6 +402,13 @@ def parse_arguments() -> argparse.Namespace:
         "--use_negative_prompt", action="store_true", default=False, help="Use negative prompt CFG"
     )
     parser.add_argument("--fps", type=int, default=10, help="Output video fps")
+    parser.add_argument(
+        "--panel_width",
+        type=int,
+        default=None,
+        help="Resize each panel to this width in the stacked strip (aspect-preserving); "
+        "keeps a wide multi-panel row under the H.264 max frame width. Default: native.",
+    )
     parser.add_argument(
         "--num_samples", type=int, default=5, help="Number of validation clips to visualize"
     )
@@ -432,13 +461,20 @@ def main() -> None:
     for i, batch in enumerate(dataloader):
         if i >= args.num_samples:
             break
-        with_path = os.path.join(args.save_root, f"sample_{i:03d}_with_static")
-        without_path = os.path.join(args.save_root, f"sample_{i:03d}_without_static")
+        key_list = batch.get("__key__") or []
+        scene = str(key_list[0]) if key_list else "unknown"
+        scene_slug = "".join(c if (c.isalnum() or c in "-_") else "_" for c in scene)[:40]
+        with_path = os.path.join(args.save_root, f"sample_{i:03d}_{scene_slug}_with_static")
+        without_path = os.path.join(args.save_root, f"sample_{i:03d}_{scene_slug}_without_static")
         if os.path.exists(with_path + ".mp4") and os.path.exists(without_path + ".mp4"):
             log.info(f"Skipping sample {i}, already exists", rank0_only=True)
             continue
 
-        log.info(f"[{i}] {batch.get('ai_caption', [['']])[0]}", rank0_only=True)
+        scene_caption = _scene_caption(batch, i, args)
+        log.info(f"[{i}] {scene_caption}", rank0_only=True)
+        with open(os.path.join(args.save_root, "scenes.tsv"), "a", encoding="utf-8") as _mf:
+            _prompt = scene_caption.split("  |  ", 1)[-1].replace("\t", " ").replace("\n", " ")
+            _mf.write(f"{i}\t{scene}\tsample_{i:03d}_{scene_slug}_with_static.mp4\t{_prompt}\n")
 
         out = engine.generate_pair(
             batch,
@@ -455,13 +491,19 @@ def main() -> None:
 
         _save_panels(
             [out["gt"], out["hdmap"], out["static_recon"], out["generated_with_static"]],
+            ["GT", "HD-map", "static-recon", "generated (HD-map + static-recon)"],
             with_path,
             fps=args.fps,
+            scene_caption=scene_caption,
+            panel_width=args.panel_width,
         )
         _save_panels(
             [out["gt"], out["hdmap"], out["generated_without_static"]],
+            ["GT", "HD-map", "generated (HD-map only)"],
             without_path,
             fps=args.fps,
+            scene_caption=scene_caption,
+            panel_width=args.panel_width,
         )
 
     engine.cleanup()

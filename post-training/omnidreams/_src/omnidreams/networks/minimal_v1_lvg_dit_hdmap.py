@@ -13,6 +13,13 @@ from omnidreams._src.imaginaire.utils import log
 from omnidreams._src.predict2.conditioner import DataType
 from omnidreams._src.predict2.networks.minimal_v4_dit import MiniTrainDIT, PatchEmbed
 
+# See causal_cosmos_hdmap.py: the legacy hdmap branch keeps the module name
+# `additional_patch_embedding` (checkpoint-key compatible); every other hint
+# modality is a separate, *always zero-initialised* branch under
+# `additional_hint_patch_embeddings[<key>]` (ControlNet zero-conv) so it starts
+# as a strict no-op on a model resumed from an hdmap-only checkpoint.
+_LEGACY_HINT_KEY = "control_input_hdmap_bbox"
+
 
 class MinimalV1LVGDiTHdmapConcat(MiniTrainDIT):
     def __init__(
@@ -37,16 +44,26 @@ class MinimalV1LVGDiTHdmapConcat(MiniTrainDIT):
         # Back-compat: single-hint callers configure via additional_concat_ch
         # (keeps existing hdmap-only experiment configs unchanged).
         if hint_channels is None:
-            hint_channels = {"control_input_hdmap_bbox": additional_concat_ch} if additional_concat_ch else {}
-        self.hint_channels = {k: v for k, v in hint_channels.items() if v}
-        self.additional_concat_ch = additional_concat_ch  # back-compat attr
-        self.additional_init_method = additional_init_method
+            hint_channels = {_LEGACY_HINT_KEY: additional_concat_ch} if additional_concat_ch else {}
+        hint_channels = {k: v for k, v in hint_channels.items() if v}
+        hdmap_ch = hint_channels.pop(_LEGACY_HINT_KEY, 0)
+        self.extra_hint_channels = dict(hint_channels)
 
-        if self.hint_channels:
+        self.additional_concat_ch = hdmap_ch  # back-compat attr (hdmap ch width)
+        self.additional_init_method = additional_init_method
+        if hdmap_ch:
             assert additional_init_method in ("random_init", "zero_init"), (
                 "only support random_init or zero_init for additional_concat_ch"
             )
-        self.additional_patch_embeddings = nn.ModuleDict(
+            self.additional_patch_embedding = PatchEmbed(
+                spatial_patch_size=self.patch_spatial,
+                temporal_patch_size=self.patch_temporal,
+                in_channels=hdmap_ch,
+                out_channels=self.model_channels,
+            )
+
+        # Extra hint branches: always zero-initialised (ControlNet zero-conv).
+        self.additional_hint_patch_embeddings = nn.ModuleDict(
             {
                 hint_key: PatchEmbed(
                     spatial_patch_size=self.patch_spatial,
@@ -54,7 +71,7 @@ class MinimalV1LVGDiTHdmapConcat(MiniTrainDIT):
                     in_channels=ch,
                     out_channels=self.model_channels,
                 )
-                for hint_key, ch in self.hint_channels.items()
+                for hint_key, ch in self.extra_hint_channels.items()
             }
         )
         self._init_additional_patch_embeddings()
@@ -65,25 +82,30 @@ class MinimalV1LVGDiTHdmapConcat(MiniTrainDIT):
 
     def _init_additional_patch_embeddings(self) -> None:
         # hasattr guard: MiniTrainDIT.__init__ calls self.init_weights()
-        # before this subclass's __init__ has set self.hint_channels
-        # (assigned after super().__init__() returns) — that first,
-        # premature call must no-op rather than AttributeError.
-        if not getattr(self, "hint_channels", None):
+        # before this subclass's __init__ has created the modules below — that
+        # first, premature call must no-op rather than AttributeError.
+        if not hasattr(self, "additional_hint_patch_embeddings"):
             return
-        if self.additional_init_method == "random_init":
-            for embed in self.additional_patch_embeddings.values():
-                embed.init_weights()
-        else:  # zero_init
-            self._zero_init_additional_patch_embedding()
+        if getattr(self, "additional_patch_embedding", None) is not None:
+            if self.additional_init_method == "random_init":
+                self.additional_patch_embedding.init_weights()
+            else:  # zero_init
+                self._zero_init_module(self.additional_patch_embedding)
+        for embed in self.additional_hint_patch_embeddings.values():
+            self._zero_init_module(embed)
+
+    @staticmethod
+    def _zero_init_module(module: nn.Module) -> None:
+        """Zero initialize a patch-embedding branch's weights."""
+        for m in module.modules():
+            if isinstance(m, (nn.Linear, nn.Conv2d, nn.Conv3d)):
+                nn.init.zeros_(m.weight)
+                if m.bias is not None:
+                    nn.init.zeros_(m.bias)
 
     def _zero_init_additional_patch_embedding(self) -> None:
-        """Zero initialize all additional patch embedding branches' weights."""
-        for embed in self.additional_patch_embeddings.values():
-            for module in embed.modules():
-                if isinstance(module, (nn.Linear, nn.Conv2d, nn.Conv3d)):
-                    nn.init.zeros_(module.weight)
-                    if module.bias is not None:
-                        nn.init.zeros_(module.bias)
+        if getattr(self, "additional_patch_embedding", None) is not None:
+            self._zero_init_module(self.additional_patch_embedding)
 
     def _add_hint_embeddings(
         self,
@@ -91,16 +113,18 @@ class MinimalV1LVGDiTHdmapConcat(MiniTrainDIT):
         control_input_hdmap_bbox: Optional[torch.Tensor],
         control_input_static_recon: Optional[torch.Tensor],
     ) -> torch.Tensor:
-        """Sum in each configured hint branch's patch embedding."""
-        if not self.hint_channels:
-            return x_B_T_H_W_D
+        """Sum in the hdmap branch, then each zero-init extra hint branch."""
         hint_values = {
             "control_input_hdmap_bbox": control_input_hdmap_bbox,
             "control_input_static_recon": control_input_static_recon,
         }
-        for hint_key, embed in self.additional_patch_embeddings.items():
+        if getattr(self, "additional_patch_embedding", None) is not None:
+            hint_value = hint_values["control_input_hdmap_bbox"]
+            assert hint_value is not None, "control_input_hdmap_bbox must be provided when the hdmap branch is enabled"
+            x_B_T_H_W_D = x_B_T_H_W_D + self.additional_patch_embedding(hint_value)
+        for hint_key, embed in self.additional_hint_patch_embeddings.items():
             hint_value = hint_values.get(hint_key)
-            assert hint_value is not None, f"{hint_key} must be provided since hint_channels includes it"
+            assert hint_value is not None, f"{hint_key} must be provided since it is a configured hint branch"
             x_B_T_H_W_D = x_B_T_H_W_D + embed(hint_value)
         return x_B_T_H_W_D
 
@@ -216,5 +240,7 @@ class MinimalV1LVGDiTHdmapConcat(MiniTrainDIT):
         if self.extra_image_context_dim is not None:
             fully_shard(self.img_context_proj, mesh=mesh, reshard_after_forward=False, **fsdp_kwargs)
 
-        for embed in self.additional_patch_embeddings.values():
+        if getattr(self, "additional_patch_embedding", None) is not None:
+            fully_shard(self.additional_patch_embedding, mesh=mesh, reshard_after_forward=True, **fsdp_kwargs)
+        for embed in self.additional_hint_patch_embeddings.values():
             fully_shard(embed, mesh=mesh, reshard_after_forward=True, **fsdp_kwargs)

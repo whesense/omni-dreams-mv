@@ -200,9 +200,12 @@ COSMOS2_2B_SF_RES720P_FPS30_I2V_HDMAP_CHUNK2_VAE_ENCODE_LOC6: LazyDict = LazyDic
 )
 
 
-# Same L0 self-forcing distillation recipe, plus a second additive static-recon
-# hint branch (alongside hdmap) on all three nets (student + both teacher
-# score nets) — see CosmosCausalHdmapDiT / MinimalV1LVGDiTHdmapConcat.hint_channels.
+# Same L0 self-forcing distillation recipe, plus a second static-recon hint
+# branch (alongside hdmap) on all three nets (student + both teacher score
+# nets). static_recon is an always zero-initialised `additional_hint_patch_embeddings`
+# branch (ControlNet zero-conv) — a strict no-op at load time, learned during
+# distillation — while the hdmap branch stays the legacy `additional_patch_embedding`
+# loaded from the E1/E2 parents. See CosmosCausalHdmapDiT / MinimalV1LVGDiTHdmapConcat.
 COSMOS2_2B_SF_RES720P_FPS30_I2V_HDMAP_STATIC_RECON_CHUNK2_VAE_ENCODE_LOC6: LazyDict = LazyDict(
     dict(
         defaults=[
