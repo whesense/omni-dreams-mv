@@ -274,7 +274,7 @@ MAX_VAL_ITER="trainer.max_val_iter=50"
 #   VIZ_ENABLED=false -> turn it off
 VIZ_ENABLED="${VIZ_ENABLED:-true}"
 VIZ_N="${VIZ_N:-1}"
-VIZ_IDX="${VIZ_IDX:-}"
+VIZ_IDX="${VIZ_IDX:-1}"   # selected scene: val-set index 1 (from scenes.tsv)
 VIZ_SCENES="${VIZ_SCENES:-}"
 VIZ_ARGS=("trainer.callbacks.paired_hint_val_viz.enabled=${VIZ_ENABLED}")
 if [[ -n "${VIZ_IDX}" ]]; then

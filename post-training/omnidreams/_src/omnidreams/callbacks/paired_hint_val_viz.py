@@ -47,6 +47,7 @@ from omnidreams._src.imaginaire.utils import distributed, log, misc
 from omnidreams._src.imaginaire.utils.callback import Callback
 from omnidreams._src.imaginaire.visualize.video import save_img_or_video
 from omnidreams._src.omnidreams.utils.panel_labels import label_and_stack_panels
+from omnidreams._src.predict2_multiview.datasets.multiview import collate_fn
 
 HDMAP_KEY = "control_input_hdmap_bbox"
 STATIC_KEY = "control_input_static_recon"
@@ -150,22 +151,31 @@ class PairedHintValViz(Callback):
         if self.scenes_data_root:
             kw["data_root"] = self.scenes_data_root
         sharded = instantiate(self.config.dataloader_val, **kw)
+        # collate_fn=collate_fn: reuse the dataset's own collate (groups
+        # non-tensor fields into plain lists, tensors via torch.stack) rather
+        # than torch's default_collate, which raises TypeError the moment any
+        # field is None — e.g. front_cam_view_idx_sample_position is always
+        # None for single-camera configs (LocalMultiviewVideoDataset.__getitem__),
+        # which every other consumer of this dataset tolerates via this same
+        # collate_fn.
         self._loader = torch.utils.data.DataLoader(
-            sharded.dataset, batch_size=1, shuffle=False, sampler=None, num_workers=0
+            sharded.dataset, batch_size=1, shuffle=False, sampler=None, num_workers=0, collate_fn=collate_fn
         )
         return self._loader
 
     def _run(self, model: ImaginaireModel, iteration: int) -> None:
         loader = self._get_loader()
         if self.scene_indices:
+            # Index the dataset directly and collate only the wanted samples,
+            # rather than iterating `loader` up to max(scene_indices) (which
+            # would eagerly collate every skipped index in between too).
+            dataset = loader.dataset
             wanted = self.scene_indices
-            last = wanted[-1]
             rendered = 0
-            for i, batch in enumerate(loader):
-                if i > last:
-                    break
-                if i not in wanted:
+            for i in wanted:
+                if i >= len(dataset):
                     continue
+                batch = collate_fn([dataset[i]])
                 self._render_sample(model, misc.to(batch, device="cuda"), iteration, i)
                 rendered += 1
             if rendered < len(wanted):
