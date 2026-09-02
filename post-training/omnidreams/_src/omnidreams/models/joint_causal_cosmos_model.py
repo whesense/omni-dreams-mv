@@ -219,34 +219,44 @@ class CausalJointCosmosModel(Text2WorldModelRectifiedFlow):
             # Copy weights from net to net_ema after both are properly initialized
             self.net_ema_worker.copy_to(src_model=self.net, tgt_model=self.net_ema)
 
-    def broadcast_split_for_model_parallelsim(self, x0_B_C_T_H_W, condition, epsilon_B_C_T_H_W, sigma_B_T):
+    def broadcast_split_for_model_parallelsim(
+        self, x0_B_C_T_H_W, condition, epsilon_B_C_T_H_W, sigma_B_T, split: bool | None = None
+    ):
         """
         Broadcast and split the input data and condition for model parallelism.
         Supports split_cp_in_model toggle: when False, only broadcasts without splitting.
+
+        `split` overrides `self.config.split_cp_in_model` for this call — pass explicitly
+        from callers whose main tensor (e.g. the sampling-loop noise state in
+        generate_samples_from_batch) is handled with a different CP convention than
+        split_cp_in_model implies (e.g. always kept full length, "net handles CP split
+        internally"), so condition/hint tensors must match that convention rather than
+        the training-time one.
         """
+        split_cp_in_model = self.config.split_cp_in_model if split is None else split
         cp_group = self.get_context_parallel_group()
         cp_size = 1 if cp_group is None else cp_group.size()
         if condition.is_video and cp_size > 1:
             if x0_B_C_T_H_W is not None:
-                if self.config.split_cp_in_model:
+                if split_cp_in_model:
                     x0_B_C_T_H_W = broadcast_split_tensor(x0_B_C_T_H_W, seq_dim=2, process_group=cp_group)
                 else:
                     x0_B_C_T_H_W = broadcast(x0_B_C_T_H_W, cp_group)
             if epsilon_B_C_T_H_W is not None:
-                if self.config.split_cp_in_model:
+                if split_cp_in_model:
                     epsilon_B_C_T_H_W = broadcast_split_tensor(epsilon_B_C_T_H_W, seq_dim=2, process_group=cp_group)
                 else:
                     epsilon_B_C_T_H_W = broadcast(epsilon_B_C_T_H_W, cp_group)
             if sigma_B_T is not None:
                 assert sigma_B_T.ndim == 2, "sigma_B_T should be 2D tensor"
                 if (
-                    sigma_B_T.shape[-1] == 1 or not self.config.split_cp_in_model
+                    sigma_B_T.shape[-1] == 1 or not split_cp_in_model
                 ):  # single sigma is shared across all frames
                     sigma_B_T = broadcast(sigma_B_T, cp_group)
                 else:  # different sigma for each frame
                     sigma_B_T = broadcast_split_tensor(sigma_B_T, seq_dim=1, process_group=cp_group)
             if condition is not None:
-                condition = condition.broadcast(cp_group, split=self.config.split_cp_in_model)
+                condition = condition.broadcast(cp_group, split=split_cp_in_model)
             self.net.enable_context_parallel(cp_group)
         else:
             self.net.disable_context_parallel()
@@ -773,9 +783,17 @@ class CausalJointCosmosModel(Text2WorldModelRectifiedFlow):
             num_conditional_frames_per_view=num_conditional_frames,
         )
 
-        _, condition, _, _ = self.broadcast_split_for_model_parallelsim(x0, condition, None, None)
+        # split=False: generate_samples_from_batch's sampling-loop noise state is always
+        # kept full-length across CP ranks ("net handles CP split internally" — see its
+        # broadcast-only handling of noise_B_C_T_H_W), regardless of split_cp_in_model
+        # (a training-time-only toggle for training_step's own x0 handling). Splitting
+        # condition here while noise_x stays full would size-mismatch the two inside
+        # net.forward.
+        _, condition, _, _ = self.broadcast_split_for_model_parallelsim(x0, condition, None, None, split=False)
         if guidance != 1.0:
-            _, uncondition, _, _ = self.broadcast_split_for_model_parallelsim(x0, uncondition, None, None)
+            _, uncondition, _, _ = self.broadcast_split_for_model_parallelsim(
+                x0, uncondition, None, None, split=False
+            )
 
         # For inference, check if parallel_state is initialized
         if parallel_state.is_initialized():

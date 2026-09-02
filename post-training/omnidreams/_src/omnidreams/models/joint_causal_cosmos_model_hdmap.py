@@ -195,9 +195,18 @@ class CausalJointCosmosModelHdmap(CausalJointCosmosModel):
             condition_locations=["first_random_n"],
             num_conditional_frames_per_view=num_conditional_frames,
         )
-        _, condition, _, _ = self.broadcast_split_for_model_parallelsim(x0, condition, None, None)
+        # split=False: see joint_causal_cosmos_model.py's get_velocity_fn_from_batch —
+        # generate_samples_from_batch keeps its sampling-loop noise state (and thus
+        # x_B_T_H_W_D inside CosmosCausalHdmapDiT.forward) full-length across CP ranks,
+        # so condition (including control_input_hdmap_bbox / control_input_static_recon)
+        # must also stay full-length here, not split per split_cp_in_model — otherwise
+        # _add_hint_embeddings adds a full-length main stream to a CP-shard-length hint
+        # embedding (e.g. state_t=24 vs 24/context_parallel_size).
+        _, condition, _, _ = self.broadcast_split_for_model_parallelsim(x0, condition, None, None, split=False)
         if guidance != 1.0:
-            _, uncondition, _, _ = self.broadcast_split_for_model_parallelsim(x0, uncondition, None, None)
+            _, uncondition, _, _ = self.broadcast_split_for_model_parallelsim(
+                x0, uncondition, None, None, split=False
+            )
 
         # For inference, check if parallel_state is initialized
         if parallel_state.is_initialized():

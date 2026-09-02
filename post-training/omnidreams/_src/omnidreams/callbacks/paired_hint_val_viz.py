@@ -136,7 +136,7 @@ class PairedHintValViz(Callback):
             with _preserved_rng():
                 self._run(model, iteration)
         except Exception as e:  # never break training over a viz failure
-            log.warning(f"PairedHintValViz: iter {iteration} failed: {e!r}")
+            log.exception(f"PairedHintValViz: iter {iteration} failed: {e!r}")
         finally:
             model.kv_cache1 = None
             model.kv_cache2 = None
