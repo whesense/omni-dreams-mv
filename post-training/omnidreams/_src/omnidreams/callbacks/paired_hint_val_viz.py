@@ -72,6 +72,67 @@ def _preserved_rng():
             torch.cuda.set_rng_state_all(cuda_states)
 
 
+@contextlib.contextmanager
+def _cp_disabled_for_unsplit_generation(model: ImaginaireModel):
+    """Run generation with context parallelism off when the net expects pre-split input.
+
+    generate_samples_from_batch (joint_causal_cosmos_model.py) always keeps its
+    sampling-loop noise state *full length* on every CP rank ("CP broadcast (no
+    split; net handles CP split internally)"), and CausalJointCosmosModelHdmap's
+    velocity_fn keeps the condition/hint tensors full length to match. Two
+    families of nets sit behind that convention:
+
+      * causal/chunked (E1/E4, ``cosmos_v2_2b_causal_hdmap`` ->
+        CosmosCausalHdmapDiT, split_cp_in_model=False): really does split
+        internally (split_inputs_cp / cat_outputs_cp in causal_cosmos.py), so
+        full-length in / full-length out is correct. Leave CP alone.
+      * bidirectional full-block (E2/E5, ``cosmos_v1_2B_hdmap`` ->
+        MinimalV1LVGDiTHdmapConcat, split_cp_in_model=True): a plain MiniTrainDIT,
+        which assumes its input is *already* CP-split — only VideoPositionEmb
+        scales T back up by cp_size to build rope, then splits the embedding.
+        Feeding it the full T=state_t block with CP enabled therefore asks for
+        rope over state_t * cp_size latent frames, which overruns the rope
+        buffer (max_frames=128; e.g. 24 * 8 = 192 -> "Sizes of tensors must
+        match except in dimension 3. Expected size 128 but got size 192").
+
+    For the second family the whole block has to be denoised on one GPU, exactly
+    like the validated single-clip inference path (run_jobs/infer_e5.sh runs E5
+    at context_parallel_size=1). Every rank generates the same clip anyway (this
+    callback deliberately uses an un-sharded loader), so dropping CP costs
+    redundant compute, not correctness, and removes CP collectives rather than
+    desyncing them.
+
+    max_latent_frames_per_gpu is pinned to 1 for the same window: it only sizes
+    the causal KV cache (_initialize_kv_cache), which cp_size no longer divides,
+    so it would otherwise allocate frame_seq_length * state_t tokens of k+v per
+    block on a single rank — ~19 GB at 704x1280/t24/28 blocks, on top of live
+    training state — for a cache this net never reads (MinimalV1LVGDiTHdmapConcat.
+    forward drops kv_cache with the rest of **kwargs, and a full-block model
+    denoises in one pass anyway).
+
+    Shadowing get_context_parallel_group (a staticmethod) with an instance
+    attribute is what keeps broadcast_split_for_model_parallelsim — called
+    *inside* generate_samples_from_batch, after this callback has handed off —
+    from re-enabling CP on the net.
+    """
+    cp_group = model.get_context_parallel_group()
+    if not getattr(model.config, "split_cp_in_model", False) or cp_group is None or cp_group.size() <= 1:
+        yield
+        return
+    was_enabled = getattr(model.net, "is_context_parallel_enabled", False)
+    max_latent_frames = model.max_latent_frames_per_gpu
+    model.net.disable_context_parallel()
+    model.get_context_parallel_group = lambda: None
+    model.max_latent_frames_per_gpu = 1
+    try:
+        yield
+    finally:
+        del model.get_context_parallel_group
+        model.max_latent_frames_per_gpu = max_latent_frames
+        if was_enabled:
+            model.net.enable_context_parallel(cp_group)
+
+
 def _slug(s: str) -> str:
     return "".join(c if (c.isalnum() or c in "-_") else "_" for c in s)[:40]
 
@@ -133,7 +194,7 @@ class PairedHintValViz(Callback):
         if not self.enabled or self._validation_round % self.every_n_validation != 0:
             return
         try:
-            with _preserved_rng():
+            with _preserved_rng(), _cp_disabled_for_unsplit_generation(model):
                 self._run(model, iteration)
         except Exception as e:  # never break training over a viz failure
             log.exception(f"PairedHintValViz: iter {iteration} failed: {e!r}")
