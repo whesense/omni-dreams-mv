@@ -145,6 +145,26 @@ class MinimalV1LVGDiTHdmapConcat(MiniTrainDIT):
     ) -> torch.Tensor | List[torch.Tensor] | Tuple[torch.Tensor, List[torch.Tensor]]:
         del kwargs
 
+        # Align every tensor that gets concatenated into / summed onto the patch-embed
+        # input with the embedder's own compute dtype. `prepare_embedded_sequence`
+        # (minimal_v4_dit.py) concatenates `padding_mask` *without* a `.type_as()`, and
+        # `padding_mask` arrives as float32 straight from the dataset
+        # (local_multiview.py: torch.zeros(..., dtype=torch.float32); the conditioner's
+        # ReMapkey for it is declared `dtype=None`, i.e. a no-op cast). torch.cat then
+        # silently type-promotes the bf16 x to float32, and x_embedder's bf16 Linear
+        # raises "mat1 and mat2 must have the same dtype: float != BFloat16".
+        # Callers that pre-cast the whole data batch to model dtype (inference_i2v.py /
+        # visualize_val.py via to_with_skip_tensor) never hit this; callers that only
+        # move the batch to device (PairedHintValViz) do.
+        _dt = self.x_embedder.proj[1].weight.dtype
+        x_B_C_T_H_W = x_B_C_T_H_W.to(_dt)
+        if padding_mask is not None:
+            padding_mask = padding_mask.to(_dt)
+        if control_input_hdmap_bbox is not None:
+            control_input_hdmap_bbox = control_input_hdmap_bbox.to(_dt)
+        if control_input_static_recon is not None:
+            control_input_static_recon = control_input_static_recon.to(_dt)
+
         if data_type == DataType.VIDEO:
             x_B_C_T_H_W = torch.cat([x_B_C_T_H_W, condition_video_input_mask_B_C_T_H_W.type_as(x_B_C_T_H_W)], dim=1)
         else:
