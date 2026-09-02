@@ -1230,6 +1230,20 @@ class CausalJointCosmosModel(Text2WorldModelRectifiedFlow):
                     timesteps_B_T.unsqueeze(0) if timesteps_B_T.ndim == 1 else timesteps_B_T
                 )  # add dimension for batch
 
+        if not getattr(self, "_dbg_denoise_dtype_logged", False):
+            self._dbg_denoise_dtype_logged = True
+            hint_dtypes = {
+                k: tuple(v.shape[:2]) + (v.dtype,)
+                for k, v in condition.to_dict().items()
+                if isinstance(v, torch.Tensor) and v.is_floating_point()
+            }
+            log.warning(
+                f"[DBG dtype] xt_B_C_T_H_W(pre-cast)={xt_B_C_T_H_W.dtype} "
+                f"tensor_kwargs={self.tensor_kwargs} "
+                f"gt_frames={condition.gt_frames.dtype if condition.gt_frames is not None else None} "
+                f"condition_fields(shape[:2],dtype)={hint_dtypes}"
+            )
+
         # forward pass through the network
         net_output_B_C_T_H_W = self.net(
             x_B_C_T_H_W=xt_B_C_T_H_W.to(**self.tensor_kwargs),  # Eq. 7 of https://arxiv.org/pdf/2206.00364.pdf

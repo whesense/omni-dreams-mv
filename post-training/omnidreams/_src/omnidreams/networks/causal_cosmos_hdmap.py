@@ -187,6 +187,15 @@ class CosmosCausalHdmapDiT(CosmosCausalDiT):
             control_input_static_recon: static-recon control input [B, C, T, H, W]
         """
         del kwargs
+        # Defensive: guarantee x matches the patch-embedder's compute dtype (bf16)
+        # regardless of what dtype the caller's sampling-loop state happens to be in
+        # (e.g. generate_samples_from_batch's noise_B_C_T_H_W starts as float32 and is
+        # only explicitly re-cast for the *previous* call's xt_B_C_T_H_W in denoise();
+        # when a "first_random_n" conditional frame gets substituted in via
+        # condition.gt_frames.type_as(xt_B_C_T_H_W) upstream, that substitution can
+        # re-widen it back to float32). Without this, x_embedder's Linear raises
+        # "mat1 and mat2 must have the same dtype" (float vs bf16 weight).
+        x_B_C_T_H_W = x_B_C_T_H_W.to(self.x_embedder.proj[1].weight.dtype)
         if data_type == DataType.VIDEO:
             x_B_C_T_H_W = torch.cat([x_B_C_T_H_W, condition_video_input_mask_B_C_T_H_W.type_as(x_B_C_T_H_W)], dim=1)
         else:
