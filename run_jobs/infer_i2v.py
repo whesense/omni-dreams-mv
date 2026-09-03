@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 
 import torch
@@ -226,6 +227,21 @@ def parse_arguments() -> tuple[argparse.Namespace, list[str]]:
         "(e.g. --sample_indices 0 5). Overrides --sample_index / --num_compare_samples.",
     )
     parser.add_argument(
+        "--static_hint_scales",
+        type=float,
+        nargs="+",
+        default=None,
+        help="With --compare_static_recon: instead of the fixed with/without pair, render one "
+        "generated panel per value, multiplying the static-recon branch's contribution by it "
+        "(MinimalV1LVGDiTHdmapConcat.hint_scales, ControlNet-style conditioning scale). "
+        "Everything else — seed, guidance, steps — is held fixed, so the panels differ only in "
+        "how loudly the hint is injected. 0 reproduces the 'without static-recon' ablation "
+        "exactly (the branch is bias-free, so a zeroed contribution == a zeroed latent), which "
+        "is why the sweep subsumes the with/without pair rather than adding to it. "
+        "Note this scales the *conditional* forward only: the CFG uncond branch already zeroes "
+        "the hint latent, so >1 also raises the static share of the guidance delta.",
+    )
+    parser.add_argument(
         "--compare_static_recon",
         action="store_true",
         help="Ignore --max_samples; instead take --num_compare_samples consecutive samples "
@@ -238,6 +254,33 @@ def parse_arguments() -> tuple[argparse.Namespace, list[str]]:
     if unknown and unknown[0] == "--":
         unknown = unknown[1:]
     return args, unknown
+
+
+STATIC_RECON_KEY = "control_input_static_recon"
+
+
+@contextlib.contextmanager
+def _static_hint_scale(model, scale: float):
+    """Temporarily scale the static-recon branch's contribution inside the DiT.
+
+    Writes MinimalV1LVGDiTHdmapConcat.hint_scales, which _add_hint_embeddings reads
+    per hint key. Restored on exit so a sweep can't leak into the next sample.
+    """
+    net = getattr(model, "net", None)
+    scales = getattr(net, "hint_scales", None)
+    if scales is None:
+        raise RuntimeError(
+            "net has no `hint_scales`: this checkout's MinimalV1LVGDiTHdmapConcat predates "
+            "--static_hint_scales. Failing loudly rather than rendering a sweep of identical "
+            "panels — check OMNI_ROOT points at the tree that has the hint-scale support."
+        )
+    prev = dict(scales)
+    scales[STATIC_RECON_KEY] = float(scale)
+    try:
+        yield
+    finally:
+        scales.clear()
+        scales.update(prev)
 
 
 def _pixel_to_pm1(x: torch.Tensor) -> torch.Tensor:
@@ -263,9 +306,12 @@ def _scene_and_prompt(target_batch: dict) -> tuple[str, str]:
 
 def _compare_scene_caption(target_batch: dict, idx: int, args) -> str:
     scene, cap = _scene_and_prompt(target_batch)
+    sweep = ""
+    if args.static_hint_scales:
+        sweep = " static-scale sweep=" + ",".join(f"{s:g}" for s in args.static_hint_scales)
     return (
         f"sample {idx:03d} · scene {scene} · cfg={args.guidance} "
-        f"steps={args.num_steps} cond-frames={args.num_conditional_frames}  |  {cap}"
+        f"steps={args.num_steps} cond-frames={args.num_conditional_frames}{sweep}  |  {cap}"
     ).strip()
 
 
@@ -302,22 +348,39 @@ def _compare_one_sample(i2v_cli, idx: int, target_batch: dict, args, rank0: bool
 
     # Separate deepcopies so generate_from_batch's in-place mutations (normalization,
     # VAE-encoding hints via get_data_and_condition) on one variant can't leak into the other.
-    batch_with = copy.deepcopy(target_batch)
-    batch_with[NUM_CONDITIONAL_FRAMES_KEY] = args.num_conditional_frames
-    i2v_cli.clear_cache()
-    log.info(f"[compare_static_recon] sample {idx}: generating WITH static_recon")
-    video_with = i2v_cli.generate_from_batch(batch_with, **gen_kwargs)
+    def _fresh_batch():
+        b = copy.deepcopy(target_batch)
+        b[NUM_CONDITIONAL_FRAMES_KEY] = args.num_conditional_frames
+        i2v_cli.clear_cache()
+        return b
 
-    # "Without": zero the static-recon *latent* after VAE-encoding (== the model's
-    # trained dropout; the hint PatchEmbed is bias-free so a zero latent means no
-    # signal). NOT a VAE-encoded black frame, which is a nonzero OOD input.
-    batch_without = copy.deepcopy(target_batch)
-    batch_without[NUM_CONDITIONAL_FRAMES_KEY] = args.num_conditional_frames
-    i2v_cli.clear_cache()
-    log.info(f"[compare_static_recon] sample {idx}: generating WITHOUT static_recon")
-    video_without = i2v_cli.generate_from_batch(
-        batch_without, zero_static_recon_latent=True, **gen_kwargs
-    )
+    scales = list(args.static_hint_scales) if args.static_hint_scales else None
+    generated: list[tuple[str, torch.Tensor]] = []
+
+    if scales is None:
+        log.info(f"[compare_static_recon] sample {idx}: generating WITH static_recon")
+        generated.append(
+            ("generated (HD-map + static-recon)", i2v_cli.generate_from_batch(_fresh_batch(), **gen_kwargs))
+        )
+        # "Without": zero the static-recon *latent* after VAE-encoding (== the model's
+        # trained dropout; the hint PatchEmbed is bias-free so a zero latent means no
+        # signal). NOT a VAE-encoded black frame, which is a nonzero OOD input.
+        log.info(f"[compare_static_recon] sample {idx}: generating WITHOUT static_recon")
+        generated.append(
+            (
+                "generated (HD-map only)",
+                i2v_cli.generate_from_batch(_fresh_batch(), zero_static_recon_latent=True, **gen_kwargs),
+            )
+        )
+    else:
+        # Same seed / guidance / steps for every panel — the only thing that varies is
+        # how loudly the static-recon branch is injected, so differences across panels
+        # are attributable to the hint's strength alone.
+        for scale in scales:
+            log.info(f"[compare_static_recon] sample {idx}: generating at static-hint scale {scale:g}")
+            with _static_hint_scale(i2v_cli.model, scale):
+                video = i2v_cli.generate_from_batch(_fresh_batch(), **gen_kwargs)
+            generated.append((f"generated (static x{scale:g})", video))
 
     if not rank0:
         return
@@ -330,12 +393,11 @@ def _compare_one_sample(i2v_cli, idx: int, target_batch: dict, args, rank0: bool
     if torch.is_tensor(target_batch.get("control_input_hdmap_bbox")):
         panels.append(_pixel_to_pm1(target_batch["control_input_hdmap_bbox"]))
         labels.append("HD-map")
-    panels.append(_pixel_to_pm1(target_batch["control_input_static_recon"]))
+    panels.append(_pixel_to_pm1(target_batch[STATIC_RECON_KEY]))
     labels.append("static-recon")
-    panels.append(_pixel_to_pm1(video_with))
-    labels.append("generated (HD-map + static-recon)")
-    panels.append(_pixel_to_pm1(video_without))
-    labels.append("generated (HD-map only)")
+    for label, video in generated:
+        panels.append(_pixel_to_pm1(video))
+        labels.append(label)
 
     stacked = label_and_stack_panels(
         panels,
@@ -346,7 +408,8 @@ def _compare_one_sample(i2v_cli, idx: int, target_batch: dict, args, rank0: bool
     )
 
     scene_slug = "".join(c if (c.isalnum() or c in "-_") else "_" for c in scene)[:40]
-    save_name = f"compare_{idx:03d}_{scene_slug}"
+    prefix = "scalesweep" if scales is not None else "compare"
+    save_name = f"{prefix}_{idx:03d}_{scene_slug}"
     save_img_or_video(stacked, f"{args.save_root}/{save_name}", fps=args.fps)
     _append_scene_manifest(args.save_root, idx, scene, prompt, f"{save_name}.mp4")
     log.info(f"[compare_static_recon] idx={idx} scene={scene}: saved {args.save_root}/{save_name}.mp4")

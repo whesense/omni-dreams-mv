@@ -78,21 +78,34 @@ JOB_DIR="${OMNI_CACHE_DIR}/imaginaire4-output/cosmos_v2_causal_av/omnidreams/arg
 # dataloader_train itself (release.py:528-543), so pointing data_root here is
 # enough; no extra override is needed to pick up the static_recon hint.
 DATA_ROOT="${DATA_ROOT:-/home/jovyan/datasets/autonomous_vision/omnidreams_av2/val}"
-SAVE_ROOT="${SAVE_ROOT:-${JOB_DIR}/infer_val}"
+# SAVE_SUBDIR lets a wrapper (infer_e5_scale.sh) put its output in a sibling
+# directory without having to restate JOB_DIR.
+SAVE_ROOT="${SAVE_ROOT:-${JOB_DIR}/${SAVE_SUBDIR:-infer_val}}"
 
 CKPT_ROOT="${JOB_DIR}/checkpoints"
 CKPT_PATH="${CKPT_PATH:-}"
-# Default pin — set here, not passed in from run_infer_e5.py, because mpirun's job
-# launcher does not run `script` through a shell: it tokenizes the string and treats
-# the first token as the executable, so a `VAR=value bash ...` shell-style prefix from
-# the Python side breaks with "mpirun was unable to find the specified executable file"
-# (it tries to exec "VAR=value" itself). Env vars for this script must be real
-# environment variables set before invocation, or defaulted in here — never passed as
-# a leading `KEY=VAL` token in the job's script string.
-CKPT_ITER="${CKPT_ITER:-10000}"
+# Defaults to the NEWEST checkpoint, not a pinned iteration. checkpoints/ survives
+# across relaunches of the same job.name, so a pin (this used to default to 10000)
+# silently renders a previous run's checkpoint once training is restarted — the
+# failure mode is a plausible-looking video of the wrong model, which is worse than
+# an error. Set CKPT_ITER=4000 to pin deliberately, or CKPT_PATH for a full path.
+#
+# Defaults are set here rather than passed in from run_infer_e5.py because mpirun's
+# job launcher does not run `script` through a shell: it tokenizes the string and
+# treats the first token as the executable, so a `VAR=value bash ...` shell-style
+# prefix from the Python side breaks with "mpirun was unable to find the specified
+# executable file" (it tries to exec "VAR=value" itself). Env vars for this script
+# must be real environment variables set before invocation, or defaulted in here —
+# never passed as a leading `KEY=VAL` token in the job's script string.
+CKPT_ITER="${CKPT_ITER-}"
 if [[ -z "${CKPT_PATH}" ]]; then
   if [[ -n "${CKPT_ITER:-}" ]]; then
     CKPT_PATH="${CKPT_ROOT}/iter_$(printf '%09d' "${CKPT_ITER}")/model"
+  # latest_checkpoint.txt is the safe pointer while training is still running:
+  # DistributedCheckpointer writes it only after every dcp.save() for that iteration
+  # has returned (predict2/checkpointer/dcp.py:666-677), so it never names a
+  # half-written iter_* directory. The ls fallback below has no such guarantee and
+  # only runs if the file is missing entirely.
   elif [[ -s "${CKPT_ROOT}/latest_checkpoint.txt" ]]; then
     latest_iter="$(tr -d '[:space:]' < "${CKPT_ROOT}/latest_checkpoint.txt")"
     if [[ -z "${latest_iter}" ]]; then
@@ -151,6 +164,12 @@ fi
 if [[ "${COMPARE_STATIC_RECON}" == "1" ]]; then
   COMPARE_ARGS+=(--compare_static_recon)
 fi
+# Extra infer_i2v.py argparse flags from a wrapper script. Must land before the
+# `--` below (everything after it is parsed by Hydra, not argparse) — this is why
+# they can't just be appended as "$@". infer_e5_scale.sh uses it for
+# --static_hint_scales. Word-split on purpose: it carries several tokens.
+# shellcheck disable=SC2206
+EXTRA_INFER_ARGS_ARR=(${EXTRA_INFER_ARGS:-})
 
 python -m torch.distributed.run \
   --nproc_per_node="${TORCHRUN_NPROC}" \
@@ -167,6 +186,7 @@ python -m torch.distributed.run \
   --save_root "${SAVE_ROOT}" \
   --save_output_for_viz \
   "${COMPARE_ARGS[@]}" \
+  "${EXTRA_INFER_ARGS_ARR[@]}" \
   -- \
   dataloader_train.data_root="${DATA_ROOT}" \
   dataloader_train.augmentation_config.resolution_hw=[704,1280] \

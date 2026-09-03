@@ -250,11 +250,26 @@ SAVE_ITER="checkpoint.save_iter=${SAVE_ITER_VALUE}"
 # max_iter is cut down to a few thousand, the LR never actually decays over
 # the run. Keep this derived from MAX_ITER_VALUE so the two can't drift.
 CYCLE_LENGTHS="scheduler.cycle_lengths=[${MAX_ITER_VALUE}]"
-# EXPERIMENT=4/5-only: control_input_static_recon's CFG-style drop
-# probability defaults to 0.0 in the release config (always-on hint) — raise
-# it so the model also learns a usable unconditioned mode, mirroring the
-# existing text dropout_rate=0.2.
-DROPOUT_RATE="model.config.conditioner.control_input_static_recon.dropout_rate=0.2"
+# EXPERIMENT=4/5-only: control_input_static_recon's CFG-style drop probability.
+# Set to 0.0 (static-recon always on) rather than the 0.2 used earlier: the
+# static_recon branch is zero-initialised (ControlNet zero-conv) and has to grow
+# from nothing, so on a short run (max_iter=10k) spending 20% of samples on the
+# "hint dropped" mode just dilutes the budget. Goal here is the best model, not
+# an ablation.
+#
+# Consequences of 0.0, worth knowing when reading results:
+#   * get_condition_uncondition only forces a drop for embedders with
+#     dropout_rate > 1e-4, so at 0.0 the CFG uncond branch keeps static_recon —
+#     i.e. `guidance` amplifies the text prompt only, no longer text+static
+#     jointly (hdmap already behaved this way, its rate is 0.0 too).
+#   * the PairedHintValViz "without static" panel becomes an out-of-distribution
+#     probe (the model never sees a zeroed static latent in training), so read it
+#     as a sanity check, not as a trained mode. Set
+#     trainer.callbacks.paired_hint_val_viz.save_without_static=false to skip it
+#     and halve the viz cost (it runs generation twice per sample).
+# Override with STATIC_DROPOUT=0.1 etc. to reintroduce a hint-free mode.
+STATIC_DROPOUT="${STATIC_DROPOUT:-0.0}"
+DROPOUT_RATE="model.config.conditioner.control_input_static_recon.dropout_rate=${STATIC_DROPOUT}"
 # EXPERIMENT=5-only: trainer.run_validation already defaults to True for this
 # experiment (release.py:523, unlike E4) — validation_iter still needs to be
 # matched to SAVE_ITER_VALUE (default is 100, far too frequent once max_iter

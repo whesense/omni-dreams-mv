@@ -74,6 +74,19 @@ class MinimalV1LVGDiTHdmapConcat(MiniTrainDIT):
                 for hint_key, ch in self.extra_hint_channels.items()
             }
         )
+
+        # ControlNet-style conditioning scale, per hint key, applied in
+        # _add_hint_embeddings. Deliberately a plain dict of Python floats and NOT
+        # an nn.Parameter/buffer: nothing enters the checkpoint, nothing is
+        # trained, and an unset key (the default) leaves the forward pass
+        # bit-identical. It exists so inference can turn one hint's contribution
+        # up or down on an already-trained model — see run_jobs/infer_e5_scale.sh.
+        #
+        # Python floats are weak-typed in torch, so `scale * emb` on a bf16
+        # embedding stays bf16. A float32 *tensor* scalar here would promote it
+        # and re-trip the dtype mismatch documented in forward() below.
+        self.hint_scales: dict[str, float] = {}
+
         self._init_additional_patch_embeddings()
 
     def init_weights(self):
@@ -121,12 +134,21 @@ class MinimalV1LVGDiTHdmapConcat(MiniTrainDIT):
         if getattr(self, "additional_patch_embedding", None) is not None:
             hint_value = hint_values["control_input_hdmap_bbox"]
             assert hint_value is not None, "control_input_hdmap_bbox must be provided when the hdmap branch is enabled"
-            x_B_T_H_W_D = x_B_T_H_W_D + self.additional_patch_embedding(hint_value)
+            x_B_T_H_W_D = self._add_scaled_hint(
+                x_B_T_H_W_D, _LEGACY_HINT_KEY, self.additional_patch_embedding(hint_value)
+            )
         for hint_key, embed in self.additional_hint_patch_embeddings.items():
             hint_value = hint_values.get(hint_key)
             assert hint_value is not None, f"{hint_key} must be provided since it is a configured hint branch"
-            x_B_T_H_W_D = x_B_T_H_W_D + embed(hint_value)
+            x_B_T_H_W_D = self._add_scaled_hint(x_B_T_H_W_D, hint_key, embed(hint_value))
         return x_B_T_H_W_D
+
+    def _add_scaled_hint(self, x_B_T_H_W_D: torch.Tensor, hint_key: str, hint_emb: torch.Tensor) -> torch.Tensor:
+        """x + scale * hint_emb, skipping the multiply entirely at the 1.0 default."""
+        scale = getattr(self, "hint_scales", {}).get(hint_key, 1.0)
+        if scale == 1.0:
+            return x_B_T_H_W_D + hint_emb
+        return x_B_T_H_W_D + scale * hint_emb
 
     def forward(
         self,
