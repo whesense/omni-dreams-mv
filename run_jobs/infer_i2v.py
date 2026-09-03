@@ -242,6 +242,12 @@ def parse_arguments() -> tuple[argparse.Namespace, list[str]]:
         "the hint latent, so >1 also raises the static share of the guidance delta.",
     )
     parser.add_argument(
+        "--show_prompt",
+        action="store_true",
+        help="With --compare_static_recon: include the scene's ai_caption prompt text in the "
+        "caption bar under the panel row. Off by default — it's long and clutters the strip.",
+    )
+    parser.add_argument(
         "--compare_static_recon",
         action="store_true",
         help="Ignore --max_samples; instead take --num_compare_samples consecutive samples "
@@ -309,9 +315,13 @@ def _compare_scene_caption(target_batch: dict, idx: int, args) -> str:
     sweep = ""
     if args.static_hint_scales:
         sweep = " static-scale sweep=" + ",".join(f"{s:g}" for s in args.static_hint_scales)
+    # The ai_caption prompt text is deliberately dropped from the caption bar (it's
+    # long and clutters the strip); scene id + render params are kept. Pass
+    # --show_prompt to put it back.
+    prompt_part = f"  |  {cap}" if getattr(args, "show_prompt", False) else ""
     return (
         f"sample {idx:03d} · scene {scene} · cfg={args.guidance} "
-        f"steps={args.num_steps} cond-frames={args.num_conditional_frames}{sweep}  |  {cap}"
+        f"steps={args.num_steps} cond-frames={args.num_conditional_frames}{sweep}{prompt_part}"
     ).strip()
 
 

@@ -69,9 +69,12 @@ HYDRA_EXPERIMENT="${HYDRA_EXPERIMENT:-teacher_cosmos2_2B_single_view_t24_hdmap_s
 # job.path_local = IMAGINAIRE_OUTPUT_ROOT/<project>/<group>/<name>. project
 # ("cosmos_v2_causal_av") comes from causal_cosmos2/config.py, group
 # ("omnidreams") from release.py's TEACHER_COSMOS2_2B_HDMAP_STATIC_RECON_VAE
-# — name is train_e5.sh's JOB_NAME override, not the experiment's own default
-# job.name, so this must track that script if it ever changes.
-JOB_DIR="${OMNI_CACHE_DIR}/imaginaire4-output/cosmos_v2_causal_av/omnidreams/argo_front_10fps_static_recon_teacher"
+# — name is train_e5.sh's JOB_NAME override on the cluster
+# (fixed_argo_front_10fps_static_recon_teacher — a "fixed_" prefix so this run
+# gets its own directory instead of colliding with an earlier one under the
+# same name), not the experiment's own default job.name, so this must track
+# that script if it ever changes.
+JOB_DIR="${OMNI_CACHE_DIR}/imaginaire4-output/cosmos_v2_causal_av/omnidreams/fixed_argo_front_10fps_static_recon_teacher"
 # Sibling "val" of train_e5.sh's static-recon AV2 DATA_ROOT_PATH. Must contain
 # the same DATA_ROOT/static_recon/<camera>/<uuid>.mp4 tree as train — the
 # release experiment config wires camera_static_recon_key_mapping into

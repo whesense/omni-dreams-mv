@@ -220,7 +220,11 @@ VAL_DATA_ROOT_PATH="${DATA_ROOT_PATH%/train}/val"
 VAL_DATA_ROOT="dataloader_val.data_root=${VAL_DATA_ROOT_PATH}"
 VAL_HOLDOUT_FRAC="dataloader_val.val_holdout_frac=1.0"
 TRAIN_HOLDOUT_FRAC="dataloader_train.val_holdout_frac=0.0"
-JOB_NAME="job.name=argo_front_10fps_static_recon_teacher"
+# "fixed_" prefix: earlier run of this same experiment already occupies
+# .../omnidreams/argo_front_10fps_static_recon_teacher/checkpoints — this gives
+# the current run its own directory instead of resuming into (and mixing
+# checkpoints with) that one. infer_e5.sh's JOB_DIR must track this.
+JOB_NAME="job.name=fixed_argo_front_10fps_static_recon_teacher"
 # Matches the checkpoint's own pretraining/mid-training resolution
 # (release.py COSMOS2_2B_DF_HDMAP_VAE_CHUNK2 / TEACHER_COSMOS2_2B_HDMAP_VAE,
 # resolution_hw=(704, 1280)) rather than the release default for E4/E5
