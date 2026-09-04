@@ -19,7 +19,19 @@ learned projection from that space into token space. Copying its video-latent
 columns into the hint branch makes the hint enter as a faint copy of an image
 token the model already understands, rather than as a direction it must first find.
 
-Magnitude is somebody else's job. A zero-init branch contributes nothing until its
+Choosing ``scale`` — read this before enabling it. The seed is not a weak version of
+the trained branch; it is a direct injection of a clean latent into the noisy input.
+Because the hint goes through the same ``encode()`` as the video latent, the forward
+pass becomes ``x_embedder(xt) + scale * x_embedder_video(static_latent)``, and at high
+sigma ``xt`` carries almost no signal — so the injected latent is the dominant
+*coherent* component of the DiT's input long before it is large in norm. Judging
+``scale`` by weight-norm ratio (0.1 looks like "a tenth of natural scale, surely
+faint") is the wrong yardstick and gets this wrong: at 0.1 the untrained model simply
+reproduces the hint, which is why release.py runs this at 0.01. Calibrate on the
+iteration-0 validation strip — ``static x1`` should differ visibly from ``static x0``
+but must not look like the static-recon panel; if it does, halve the scale.
+
+Magnitude is otherwise somebody else's job. A zero-init branch contributes nothing until its
 weights reach ``1/sqrt(fan_in)`` (~0.125 for a 16-channel hint at patch 2x2x1), and
 because AdamW's step is normalised that climb takes ~``0.125/lr`` iterations
 whatever the gradients look like. Seeding at ``scale=0.1`` lands at ~0.0118, under a
@@ -65,10 +77,10 @@ class HintBranchWarmStart(Callback):
         hint_keys: list[str] | None = None,
     ):
         self.enabled = enabled
-        # Contribution magnitude relative to the video token at step 0. Small on
-        # purpose: the point is a usable direction, not an immediately loud branch —
-        # the hint param group (optim_instantiate.get_base_optimizer) adjusts the
-        # magnitude quickly from there.
+        # Fraction of x_embedder's video-latent projection to copy in. NOT a "how loud
+        # is the branch" dial in any intuitive sense: see the module docstring, 0.1 is
+        # already enough for an untrained model to just reproduce the hint. 0.01 or less
+        # if you enable this at all.
         self.scale = scale
         # None == every branch present in additional_hint_patch_embeddings.
         self.hint_keys = list(hint_keys) if hint_keys else None

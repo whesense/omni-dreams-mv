@@ -63,13 +63,42 @@ _PAIRED_HINT_VAL_VIZ = dict(
     scenes_data_root=None,
 )
 
-# Warm-starts a zero-init hint branch from x_embedder once the checkpoint is loaded, so
-# the branch begins with a usable direction instead of spending the run climbing out of
-# zero. See omnidreams/callbacks/hint_branch_warm_start.py.
+# Seeds a zero-init hint branch from x_embedder once the checkpoint is loaded, so the
+# branch begins with a usable direction rather than having to find one. See
+# omnidreams/callbacks/hint_branch_warm_start.py.
+#
+# On, because x_embedder is a genuinely good basis for this branch to start from and a
+# better-conditioned branch is worth final quality, not just iterations. The scale is the
+# part that needs care.
+#
+# scale=0.01, emphatically not the 0.1 this shipped with first. The hint latent comes
+# from the same `self.encode()` as the video latent (joint_causal_cosmos_model_hdmap.py:
+# `hdmap_process_method="vae_encoding"`), and x_embedder's first 64 columns are exactly
+# its video-latent projection, so seeding from them makes the forward pass
+# `x_embedder(xt) + scale * x_embedder_video(static_latent)` — a *clean* latent added on
+# top of the noisy input. At high sigma xt carries almost no signal, so the injected
+# latent is the dominant *coherent* component of the input long before it is large in
+# norm. Judging this by weight-norm ratio ("0.1 is a tenth of natural scale, surely
+# faint") is the wrong yardstick: at 0.1 the untrained model simply reproduces the hint —
+# observed on the iteration-0 strip, since on_train_start runs before
+# run_validation_on_start (trainer.py:229 vs :231).
+#
+# Why that is a *quality* problem and not just a measurement one: a model that starts in
+# the copy solution has no gradient pressure to leave it. Copying is a low flow-matching
+# loss over the static part of the frame, which is most of it, and weight decay at this
+# lr is inert (~2% shrink over 30k). So it entrenches, and it fails exactly where quality
+# is judged — dynamic objects, holes and artefacts in the reconstruction, scenes where
+# the hint is worse than the val set's. Clean-hint validation will look great throughout.
+#
+# 0.01 keeps the direction and drops the injected component well under the noise it is
+# added to; hint_lr_multiplier=20 supplies the magnitude within a few hundred iterations
+# anyway, so the seed does not need to carry it. Calibration check on the iteration-0
+# strip: `static x1` should differ visibly from `static x0` but must NOT look like the
+# static-recon panel. If it does, halve the scale. Raise it only against that same check.
 _HINT_BRANCH_WARM_START = dict(
     _target_="omnidreams._src.omnidreams.callbacks.hint_branch_warm_start.HintBranchWarmStart",
     enabled=True,
-    scale=0.1,
+    scale=0.01,
 )
 
 # Logs val_flow_loss with vs without the static-recon hint, and their gap — the scalar
@@ -369,10 +398,11 @@ COSMOS2_2B_DF_HDMAP_STATIC_RECON_VAE_CHUNK2: LazyDict = LazyDict(
             # Buying those iterations back is the whole point of the multiplier; it is
             # not about the gradients being small. See predict2/utils/optim_instantiate.py.
             #
-            # This is also the *only* knob that shortens the climb. HintBranchWarmStart
-            # seeds the branch at ~0.0118 (a tenth of target), which at 6e-4 saves ~20 of
-            # those ~210 iterations — it earns its place by handing the branch a usable
-            # direction, not by making it grow faster. Don't read the two as redundant.
+            # This is also the only knob that shortens the climb — HintBranchWarmStart
+            # does not, and is not there for that. At its scale=0.01 it seeds ~0.0012,
+            # ~1% of target, so it supplies direction while this multiplier supplies
+            # magnitude. See the note on _HINT_BRANCH_WARM_START above for why the seed
+            # must stay small.
             #
             # The group keeps this experiment's weight_decay (get_base_optimizer does not
             # special-case it), but do not mistake that for a bound on how loud the branch
@@ -555,10 +585,11 @@ TEACHER_COSMOS2_2B_HDMAP_STATIC_RECON_VAE: LazyDict = LazyDict(
             # Buying those iterations back is the whole point of the multiplier; it is
             # not about the gradients being small. See predict2/utils/optim_instantiate.py.
             #
-            # This is also the *only* knob that shortens the climb. HintBranchWarmStart
-            # seeds the branch at ~0.0118 (a tenth of target), which at 6e-4 saves ~20 of
-            # those ~210 iterations — it earns its place by handing the branch a usable
-            # direction, not by making it grow faster. Don't read the two as redundant.
+            # This is also the only knob that shortens the climb — HintBranchWarmStart
+            # does not, and is not there for that. At its scale=0.01 it seeds ~0.0012,
+            # ~1% of target, so it supplies direction while this multiplier supplies
+            # magnitude. See the note on _HINT_BRANCH_WARM_START above for why the seed
+            # must stay small.
             #
             # The group keeps this experiment's weight_decay (get_base_optimizer does not
             # special-case it), but do not mistake that for a bound on how loud the branch
