@@ -66,7 +66,7 @@ export SAVE_SUBDIR="${SAVE_SUBDIR:-infer_scale_sweep}"
 # Guidance must stay fixed across the row for the comparison to mean anything: it
 # multiplies the whole (text + static) CFG delta, so varying it alongside the scale
 # would confound the two. Override it if you want, but override it for the whole run.
-export GUIDANCE="${GUIDANCE:-3}"
+export GUIDANCE="${GUIDANCE:-2}"
 
 export COMPARE_STATIC_RECON=1
 export EXTRA_INFER_ARGS="--static_hint_scales ${STATIC_SCALES}"

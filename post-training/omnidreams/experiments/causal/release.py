@@ -38,6 +38,8 @@ from omnidreams._src.imaginaire.lazy_config import LazyDict
 #   trainer.callbacks.paired_hint_val_viz.scenes_data_root=/abs/path/to/val_subset
 #       # optional: draw from a curated {video,hdmap,static_recon,caption}/<cam>/
 #       # <uuid>.* dir instead of the run's val set (indices/N apply to it)
+#   trainer.callbacks.paired_hint_val_viz.sweep_values=[0,1,2,3]  # strength sweep
+#   trainer.callbacks.paired_hint_val_viz.sweep_axis=guidance     # sweep CFG instead
 _PAIRED_HINT_VAL_VIZ = dict(
     _target_="omnidreams._src.omnidreams.callbacks.paired_hint_val_viz.PairedHintValViz",
     enabled=True,
@@ -45,12 +47,36 @@ _PAIRED_HINT_VAL_VIZ = dict(
     num_samples=1,
     scene_indices=None,
     num_steps=20,
-    guidance=5.0,
+    # 2.0, not the 5.0 that suited a text-driven CFG axis. Once the static-recon hint is
+    # the only embedder with a non-zero dropout rate, the CFG delta *is* the hint's
+    # contribution — a dense, spatially structured signal that saturates under
+    # extrapolation much earlier than a global text delta. Amplification belongs to the
+    # sweep below; guidance stays pinned so the row varies in one thing only.
+    guidance=2.0,
     shift=5.0,
     fps=10,
-    panel_width=640,
-    save_without_static=True,
+    # 3 source panels + one per sweep value. At 4 values that is 7 columns; 384 keeps the
+    # row near 2.7k px, under the H.264 max frame width.
+    panel_width=384,
+    sweep_axis="static_scale",
+    sweep_values=[0.0, 1.0, 2.0, 3.0],
     scenes_data_root=None,
+)
+
+# Warm-starts a zero-init hint branch from x_embedder once the checkpoint is loaded, so
+# the branch begins with a usable direction instead of spending the run climbing out of
+# zero. See omnidreams/callbacks/hint_branch_warm_start.py.
+_HINT_BRANCH_WARM_START = dict(
+    _target_="omnidreams._src.omnidreams.callbacks.hint_branch_warm_start.HintBranchWarmStart",
+    enabled=True,
+    scale=0.1,
+)
+
+# Logs val_flow_loss with vs without the static-recon hint, and their gap — the scalar
+# that says whether the model is actually using the branch.
+_STATIC_HINT_GAIN_LOG = dict(
+    _target_="omnidreams._src.omnidreams.callbacks.static_hint_gain.StaticHintGainLog",
+    enabled=True,
 )
 
 """
@@ -334,6 +360,35 @@ COSMOS2_2B_DF_HDMAP_STATIC_RECON_VAE_CHUNK2: LazyDict = LazyDict(
         optimizer=dict(
             lr=3e-5,
             weight_decay=1e-3,
+            # The static-recon branch is added zero-initialised and contributes nothing
+            # until its weights reach their natural scale, 1/sqrt(fan_in) = 1/sqrt(64)
+            # ~ 0.125. AdamW's step is normalised — |dw| ~ `lr` per iteration while the
+            # gradient keeps its sign, independent of gradient magnitude — so that climb
+            # costs ~0.125/lr iterations: ~4.2k at the backbone's 3e-5 (an eighth of a
+            # 30k run spent before the branch starts learning anything), ~210 at 20x.
+            # Buying those iterations back is the whole point of the multiplier; it is
+            # not about the gradients being small. See predict2/utils/optim_instantiate.py.
+            #
+            # This is also the *only* knob that shortens the climb. HintBranchWarmStart
+            # seeds the branch at ~0.0118 (a tenth of target), which at 6e-4 saves ~20 of
+            # those ~210 iterations — it earns its place by handing the branch a usable
+            # direction, not by making it grow faster. Don't read the two as redundant.
+            #
+            # The group keeps this experiment's weight_decay (get_base_optimizer does not
+            # special-case it), but do not mistake that for a bound on how loud the branch
+            # gets: decoupled decay shrinks weights by (1 - lr*wd) per step, ~2% over a
+            # 30k run at 1e-3, against a gradient step of ~lr. grad_clip (clip_norm=0.1)
+            # is no help either — one global norm, and scaling all gradients uniformly
+            # cancels out of AdamW's normalised step. In practice only the loss limits the
+            # branch, and the loss likes it loud: static-recon reconstructs the same scene,
+            # so leaning on it is a shortcut past learning dynamics.
+            #
+            # So watch the `[hint] ||hint||/||x||` line (net.hint_log_every below):
+            # settling around ~0.1-0.3 is the branch contributing, a steady climb past ~1
+            # is it taking over — and val_static_hint_gain reads that takeover as success,
+            # because it measures use of the hint, not video quality. The lever if that
+            # happens is this multiplier (drop it to ~5), not the decay.
+            hint_lr_multiplier=20.0,
         ),
         scheduler=dict(
             f_max=[0.99],
@@ -365,6 +420,10 @@ COSMOS2_2B_DF_HDMAP_STATIC_RECON_VAE_CHUNK2: LazyDict = LazyDict(
                         "control_input_hdmap_bbox": 16,
                         "control_input_static_recon": 16,
                     },
+                    # Log ||hint||/||x|| every N training forwards. A zero-init branch
+                    # that is merely undertrained and one that learned nothing look
+                    # identical from outside; this ratio separates them.
+                    hint_log_every=100,
                     rope_enable_fps_modulation=False,
                     rope_h_extrapolation_ratio=3.0,
                     rope_w_extrapolation_ratio=3.0,
@@ -410,6 +469,8 @@ COSMOS2_2B_DF_HDMAP_STATIC_RECON_VAE_CHUNK2: LazyDict = LazyDict(
                 grad_clip=dict(clip_norm=0.1),
                 iter_speed=dict(hit_thres=100),
                 paired_hint_val_viz=_PAIRED_HINT_VAL_VIZ,
+                hint_branch_warm_start=_HINT_BRANCH_WARM_START,
+                static_hint_gain_log=_STATIC_HINT_GAIN_LOG,
             ),
         ),
         dataloader_train=dict(
@@ -485,6 +546,35 @@ TEACHER_COSMOS2_2B_HDMAP_STATIC_RECON_VAE: LazyDict = LazyDict(
         optimizer=dict(
             lr=3e-5,
             weight_decay=1e-3,
+            # The static-recon branch is added zero-initialised and contributes nothing
+            # until its weights reach their natural scale, 1/sqrt(fan_in) = 1/sqrt(64)
+            # ~ 0.125. AdamW's step is normalised — |dw| ~ `lr` per iteration while the
+            # gradient keeps its sign, independent of gradient magnitude — so that climb
+            # costs ~0.125/lr iterations: ~4.2k at the backbone's 3e-5 (an eighth of a
+            # 30k run spent before the branch starts learning anything), ~210 at 20x.
+            # Buying those iterations back is the whole point of the multiplier; it is
+            # not about the gradients being small. See predict2/utils/optim_instantiate.py.
+            #
+            # This is also the *only* knob that shortens the climb. HintBranchWarmStart
+            # seeds the branch at ~0.0118 (a tenth of target), which at 6e-4 saves ~20 of
+            # those ~210 iterations — it earns its place by handing the branch a usable
+            # direction, not by making it grow faster. Don't read the two as redundant.
+            #
+            # The group keeps this experiment's weight_decay (get_base_optimizer does not
+            # special-case it), but do not mistake that for a bound on how loud the branch
+            # gets: decoupled decay shrinks weights by (1 - lr*wd) per step, ~2% over a
+            # 30k run at 1e-3, against a gradient step of ~lr. grad_clip (clip_norm=0.1)
+            # is no help either — one global norm, and scaling all gradients uniformly
+            # cancels out of AdamW's normalised step. In practice only the loss limits the
+            # branch, and the loss likes it loud: static-recon reconstructs the same scene,
+            # so leaning on it is a shortcut past learning dynamics.
+            #
+            # So watch the `[hint] ||hint||/||x||` line (net.hint_log_every below):
+            # settling around ~0.1-0.3 is the branch contributing, a steady climb past ~1
+            # is it taking over — and val_static_hint_gain reads that takeover as success,
+            # because it measures use of the hint, not video quality. The lever if that
+            # happens is this multiplier (drop it to ~5), not the decay.
+            hint_lr_multiplier=20.0,
         ),
         scheduler=dict(
             f_max=[0.99],
@@ -515,6 +605,10 @@ TEACHER_COSMOS2_2B_HDMAP_STATIC_RECON_VAE: LazyDict = LazyDict(
                         "control_input_hdmap_bbox": 16,
                         "control_input_static_recon": 16,
                     },
+                    # Log ||hint||/||x|| every N training forwards. A zero-init branch
+                    # that is merely undertrained and one that learned nothing look
+                    # identical from outside; this ratio separates them.
+                    hint_log_every=100,
                     additional_init_method="random_init",
                     rope_enable_fps_modulation=False,
                     rope_h_extrapolation_ratio=3.0,
@@ -555,6 +649,8 @@ TEACHER_COSMOS2_2B_HDMAP_STATIC_RECON_VAE: LazyDict = LazyDict(
                 grad_clip=dict(clip_norm=0.1),
                 iter_speed=dict(hit_thres=100),
                 paired_hint_val_viz=_PAIRED_HINT_VAL_VIZ,
+                hint_branch_warm_start=_HINT_BRANCH_WARM_START,
+                static_hint_gain_log=_STATIC_HINT_GAIN_LOG,
             ),
             run_validation=True,
             run_validation_on_start=True,

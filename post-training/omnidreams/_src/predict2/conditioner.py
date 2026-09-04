@@ -382,6 +382,23 @@ class BooleanFlag(AbstractEmbModel):
         return f"Output key: {key} \n\t This is a boolean flag"
 
 
+def conditional_dropout_rate(embedder) -> float:
+    """Dropout rate to use for an embedder in the *conditional* CFG branch.
+
+    Normally 0.0 — the conditional branch is the one that gets the signal. The
+    exception is an embedder trained at a dropout rate of ~1.0: it was dropped in
+    every training sample, so it has no conditional mode at all, and feeding it a
+    real input at inference is out-of-distribution on the branch that produces the
+    output. Keeping it dropped is what the model was actually trained on.
+
+    This is how a modality is turned off for a fine-tune (e.g. training a
+    hint-conditioned model without text, so guidance amplifies the hint rather than a
+    noisy caption). At every ordinary rate (0.0, 0.2, ...) this returns 0.0 and the
+    behaviour is unchanged.
+    """
+    return 1.0 if embedder.dropout_rate >= 1.0 - 1e-4 else 0.0
+
+
 class GeneralConditioner(nn.Module, ABC):
     """
     An abstract module designed to handle various embedding models with conditional and unconditional configurations.
@@ -509,7 +526,7 @@ class GeneralConditioner(nn.Module, ABC):
         """
         cond_dropout_rates, dropout_rates = {}, {}
         for emb_name, embedder in self.embedders.items():
-            cond_dropout_rates[emb_name] = 0.0
+            cond_dropout_rates[emb_name] = conditional_dropout_rate(embedder)
             dropout_rates[emb_name] = 1.0 if embedder.dropout_rate > 1e-4 else 0.0
 
         condition: Any = self(data_batch, override_dropout_rate=cond_dropout_rates)
@@ -526,9 +543,9 @@ class GeneralConditioner(nn.Module, ABC):
         """
         cond_dropout_rates, uncond_dropout_rates = {}, {}
         for emb_name, embedder in self.embedders.items():
-            cond_dropout_rates[emb_name] = 0.0
+            cond_dropout_rates[emb_name] = conditional_dropout_rate(embedder)
             if isinstance(embedder, TextAttr):
-                uncond_dropout_rates[emb_name] = 0.0
+                uncond_dropout_rates[emb_name] = cond_dropout_rates[emb_name]
             else:
                 uncond_dropout_rates[emb_name] = 1.0 if embedder.dropout_rate > 1e-4 else 0.0
 

@@ -17,7 +17,7 @@ from omnidreams._src.imaginaire.lazy_config import LazyDict
 from omnidreams._src.imaginaire.utils import log
 from omnidreams._src.imaginaire.utils.context_parallel import broadcast_split_tensor
 from omnidreams._src.imaginaire.utils.validator import Validator
-from omnidreams._src.predict2.conditioner import Text2WorldCondition, TextAttr
+from omnidreams._src.predict2.conditioner import Text2WorldCondition, TextAttr, conditional_dropout_rate
 from omnidreams._src.predict2.configs.video2world.defaults.conditioner import (
     _SHARED_CONFIG,
     GeneralConditioner,
@@ -411,9 +411,12 @@ class MultiViewConditioner(GeneralConditioner):
         """
         cond_dropout_rates, uncond_dropout_rates = {}, {}
         for emb_name, embedder in self.embedders.items():
-            cond_dropout_rates[emb_name] = 0.0
+            # See conditional_dropout_rate: an embedder trained at dropout ~1.0 has no
+            # conditional mode, so it stays dropped in both branches rather than being
+            # handed an input the model has never seen. Unchanged at every other rate.
+            cond_dropout_rates[emb_name] = conditional_dropout_rate(embedder)
             if isinstance(embedder, TextAttr) or isinstance(embedder, MVTextAttr):
-                uncond_dropout_rates[emb_name] = 0.0
+                uncond_dropout_rates[emb_name] = cond_dropout_rates[emb_name]
             else:
                 uncond_dropout_rates[emb_name] = 1.0 if embedder.dropout_rate > 1e-4 else 0.0
 

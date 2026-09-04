@@ -69,12 +69,13 @@ HYDRA_EXPERIMENT="${HYDRA_EXPERIMENT:-teacher_cosmos2_2B_single_view_t24_hdmap_s
 # job.path_local = IMAGINAIRE_OUTPUT_ROOT/<project>/<group>/<name>. project
 # ("cosmos_v2_causal_av") comes from causal_cosmos2/config.py, group
 # ("omnidreams") from release.py's TEACHER_COSMOS2_2B_HDMAP_STATIC_RECON_VAE
-# — name is train_e5.sh's JOB_NAME override on the cluster
-# (fixed_argo_front_10fps_static_recon_teacher — a "fixed_" prefix so this run
-# gets its own directory instead of colliding with an earlier one under the
-# same name), not the experiment's own default job.name, so this must track
-# that script if it ever changes.
-JOB_DIR="${OMNI_CACHE_DIR}/imaginaire4-output/cosmos_v2_causal_av/omnidreams/fixed_argo_front_10fps_static_recon_teacher"
+# — name is train_e5.sh's JOB_NAME override on the cluster, NOT the experiment's
+# own default job.name, so this must track that script whenever it changes.
+# Getting it wrong is silent: inference just reads an older run's checkpoints.
+# Set JOB_NAME=<name> to point at a previous run
+# (fixed_argo_front_10fps_static_recon_teacher, argo_front_10fps_static_recon_teacher).
+JOB_NAME="${JOB_NAME:-argo_front_10fps_static_recon_teacher_v2}"
+JOB_DIR="${OMNI_CACHE_DIR}/imaginaire4-output/cosmos_v2_causal_av/omnidreams/${JOB_NAME}"
 # Sibling "val" of train_e5.sh's static-recon AV2 DATA_ROOT_PATH. Must contain
 # the same DATA_ROOT/static_recon/<camera>/<uuid>.mp4 tree as train — the
 # release experiment config wires camera_static_recon_key_mapping into
@@ -174,6 +175,26 @@ fi
 # shellcheck disable=SC2206
 EXTRA_INFER_ARGS_ARR=(${EXTRA_INFER_ARGS:-})
 
+# Negative-prompt CFG is off by default for this experiment. train_e5.sh trains with
+# text.dropout_rate=1.0, so the model has never seen a non-zero caption embedding —
+# and get_condition_with_negative_prompt forces TextAttr to dropout 0.0 in *both* CFG
+# branches, i.e. it would put out-of-distribution text on both sides. It does not break
+# the static-recon axis (non-text embedders still follow the dropout_rate > 1e-4 rule,
+# so the hint is still dropped in uncond), it just adds a meaningless second axis.
+# Set NEGATIVE_PROMPT=1 for a checkpoint that was trained with text conditioning.
+NEGATIVE_PROMPT="${NEGATIVE_PROMPT:-0}"
+if [[ "${NEGATIVE_PROMPT}" == "1" ]]; then
+  PROMPT_ARGS=(--use_negative_prompt)
+else
+  PROMPT_ARGS=(--no_negative_prompt)
+fi
+
+# 2, not the earlier 3. With text fully dropped and hdmap always on, static-recon is the
+# only embedder with a non-zero dropout rate, so the CFG delta *is* the hint's
+# contribution — dense and spatially structured, and it saturates under extrapolation
+# earlier than a global text delta did. Amplification belongs to --static_hint_scales.
+GUIDANCE="${GUIDANCE:-2}"
+
 python -m torch.distributed.run \
   --nproc_per_node="${TORCHRUN_NPROC}" \
   --master_port="${TORCHRUN_PORT}" \
@@ -184,10 +205,11 @@ python -m torch.distributed.run \
   --input_is_train_data \
   --max_samples "${MAX_SAMPLES:-1}" \
   --num_conditional_frames "${NUM_CONDITIONAL_FRAMES:-1}" \
-  --guidance "${GUIDANCE:-3}" \
+  --guidance "${GUIDANCE}" \
   --fps "${FPS:-10}" \
   --save_root "${SAVE_ROOT}" \
   --save_output_for_viz \
+  "${PROMPT_ARGS[@]}" \
   "${COMPARE_ARGS[@]}" \
   "${EXTRA_INFER_ARGS_ARR[@]}" \
   -- \

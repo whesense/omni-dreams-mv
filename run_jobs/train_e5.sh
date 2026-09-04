@@ -220,11 +220,20 @@ VAL_DATA_ROOT_PATH="${DATA_ROOT_PATH%/train}/val"
 VAL_DATA_ROOT="dataloader_val.data_root=${VAL_DATA_ROOT_PATH}"
 VAL_HOLDOUT_FRAC="dataloader_val.val_holdout_frac=1.0"
 TRAIN_HOLDOUT_FRAC="dataloader_train.val_holdout_frac=0.0"
-# "fixed_" prefix: earlier run of this same experiment already occupies
-# .../omnidreams/argo_front_10fps_static_recon_teacher/checkpoints — this gives
-# the current run its own directory instead of resuming into (and mixing
-# checkpoints with) that one. infer_e5.sh's JOB_DIR must track this.
-JOB_NAME="job.name=fixed_argo_front_10fps_static_recon_teacher"
+# The checkpoint path is built from job.name, NOT from the Hydra experiment name, so
+# every run that changes what it is training needs its own name or it resumes into (and
+# mixes checkpoints with) the previous one. `_v2` = the iteration that adds the hint
+# param group, the x_embedder warm start and static dropout 0.1; its predecessors were
+# argo_front_10fps_static_recon_teacher and fixed_argo_front_10fps_static_recon_teacher.
+# infer_e5.sh's JOB_DIR must track this, or inference silently reads the old run.
+JOB_NAME="job.name=argo_front_10fps_static_recon_teacher_v2"
+# EXPERIMENT=4 is the causal student-init lineage, a different ancestry from the E5
+# teacher above, so it needs its own name rather than sharing JOB_NAME. Same versioning
+# rule applies to it: `_v2` because it now trains under the same recipe change as E5
+# (hint param group + x_embedder warm start + static dropout 0.1 + text dropout 1.0),
+# and reusing the bare `argo_front_10fps_static_recon` would resume into — and mix
+# checkpoints with — the pre-change E4 run. Bump this whenever E4's recipe changes.
+JOB_NAME_E4="job.name=argo_front_10fps_static_recon_v2"
 # Matches the checkpoint's own pretraining/mid-training resolution
 # (release.py COSMOS2_2B_DF_HDMAP_VAE_CHUNK2 / TEACHER_COSMOS2_2B_HDMAP_VAE,
 # resolution_hw=(704, 1280)) rather than the release default for E4/E5
@@ -245,8 +254,15 @@ RESOLUTION="dataloader_train.augmentation_config.resolution_hw=[704,1280]"
 VAL_RESOLUTION="dataloader_val.augmentation_config.resolution_hw=[704,1280]"
 FPS_DOWNSAMPLE="dataloader_train.augmentation_config.fps_downsample_factor=1"
 REPEAT="dataloader_train.repeat_factor=10"
-MAX_ITER_VALUE=10000
-SAVE_ITER_VALUE=1000
+# 30k, not 10k: the static-recon branch is zero-initialised and, even with its own
+# faster param group (release.py optimizer.hint_lr_multiplier) and the x_embedder warm
+# start (HintBranchWarmStart), it needs room to actually settle. The previous 10k run
+# ended with the branch still growing, which is most of why its effect was faint.
+MAX_ITER_VALUE=30000
+# Checkpoints deliberately less often than validation: validation is cheap and its
+# static-hint gain reading is the metric we watch, checkpoints are just disk.
+SAVE_ITER_VALUE=2000
+VALIDATION_ITER_VALUE=1000
 MAX_ITER="trainer.max_iter=${MAX_ITER_VALUE}"
 SAVE_ITER="checkpoint.save_iter=${SAVE_ITER_VALUE}"
 # Cosine LR schedule (scheduler.f_max/f_min) is paced against cycle_lengths,
@@ -255,52 +271,76 @@ SAVE_ITER="checkpoint.save_iter=${SAVE_ITER_VALUE}"
 # the run. Keep this derived from MAX_ITER_VALUE so the two can't drift.
 CYCLE_LENGTHS="scheduler.cycle_lengths=[${MAX_ITER_VALUE}]"
 # EXPERIMENT=4/5-only: control_input_static_recon's CFG-style drop probability.
-# Set to 0.0 (static-recon always on) rather than the 0.2 used earlier: the
-# static_recon branch is zero-initialised (ControlNet zero-conv) and has to grow
-# from nothing, so on a short run (max_iter=10k) spending 20% of samples on the
-# "hint dropped" mode just dilutes the budget. Goal here is the best model, not
-# an ablation.
-#
-# Consequences of 0.0, worth knowing when reading results:
-#   * get_condition_uncondition only forces a drop for embedders with
-#     dropout_rate > 1e-4, so at 0.0 the CFG uncond branch keeps static_recon —
-#     i.e. `guidance` amplifies the text prompt only, no longer text+static
-#     jointly (hdmap already behaved this way, its rate is 0.0 too).
-#   * the PairedHintValViz "without static" panel becomes an out-of-distribution
-#     probe (the model never sees a zeroed static latent in training), so read it
-#     as a sanity check, not as a trained mode. Set
-#     trainer.callbacks.paired_hint_val_viz.save_without_static=false to skip it
-#     and halve the viz cost (it runs generation twice per sample).
-# Override with STATIC_DROPOUT=0.1 etc. to reintroduce a hint-free mode.
-STATIC_DROPOUT="${STATIC_DROPOUT:-0.0}"
+# 0.1, deliberately not 0.0. Dropping the hint 10% of the time costs a tenth of the
+# sample budget and buys two things that 0.0 cannot:
+#   * get_condition_uncondition forces a drop only for embedders with
+#     dropout_rate > 1e-4. At 0.0 the CFG uncond branch keeps static_recon, so
+#     `guidance` amplifies nothing about the hint. At 0.1 the hint is what the CFG
+#     delta is made of — and since text is fully dropped (below) and hdmap never is,
+#     it is the *only* thing in it. `guidance` becomes a clean "how hard to follow
+#     static-recon" knob.
+#   * the sweep's x0 panel becomes a *trained* static-free mode rather than an
+#     out-of-distribution probe, so the rest of the row is read against something
+#     meaningful.
+# Set STATIC_DROPOUT=0.0 to go back to always-on (and then keep guidance at 1.0,
+# or the second forward pass is pure waste).
+STATIC_DROPOUT="${STATIC_DROPOUT:-0.1}"
 DROPOUT_RATE="model.config.conditioner.control_input_static_recon.dropout_rate=${STATIC_DROPOUT}"
+# EXPERIMENT=4/5: drop the text conditioning entirely for this iteration. AV2 captions
+# are noisy, and at the release default (0.2) they compete for the same residual stream
+# the hint writes into while also being the only thing `guidance` amplified. MVTextAttr
+# with use_empty_string=False replaces a dropped caption with a zero embedding, which
+# the model already saw in 20% of samples, so 1.0 is in-distribution rather than a new
+# regime. Inference must then run with --no_negative_prompt: the negative-prompt path
+# forces text back into *both* CFG branches, and this model has never seen non-zero
+# text. Set TEXT_DROPOUT=0.2 to restore the release behaviour.
+#
+# This is a one-way door for the resulting checkpoint, not just for this run: after
+# 30k iterations at 1.0 the model has no text conditioning left at all, so the
+# checkpoint cannot feed anything downstream that expects a prompt — E3 self-forcing
+# distillation, or the interactive/mp4 paths in the companion flashdreams repo —
+# without training text back in first. It is a hint-conditioning research checkpoint.
+TEXT_DROPOUT="${TEXT_DROPOUT:-1.0}"
+TEXT_DROPOUT_RATE="model.config.conditioner.text.dropout_rate=${TEXT_DROPOUT}"
+# hdmap stays at its release 0.0 (always on) — deliberately not touched.
 # EXPERIMENT=5-only: trainer.run_validation already defaults to True for this
-# experiment (release.py:523, unlike E4) — validation_iter still needs to be
-# matched to SAVE_ITER_VALUE (default is 100, far too frequent once max_iter
-# is cut to a few thousand) so a checkpoint and a val loss reading land
-# together.
+# experiment (release.py, unlike E4) — validation_iter still needs overriding
+# (default is 100, far too frequent) so the val-loss reading and the sweep strip
+# land at a useful cadence.
 RUN_VALIDATION="trainer.run_validation=true"
 RUN_VALIDATION_ON_START="trainer.run_validation_on_start=true"
-VALIDATION_ITER="trainer.validation_iter=${SAVE_ITER_VALUE}"
+VALIDATION_ITER="trainer.validation_iter=${VALIDATION_ITER_VALUE}"
 MAX_VAL_ITER="trainer.max_val_iter=50"
-# EXPERIMENT=4/5: labeled GT|hdmap|static-recon|generated viz once per validation
-# round (PairedHintValViz callback, wired in release.py).
+# EXPERIMENT=4/5: labeled GT|hdmap|static-recon|generated strip once per validation
+# round (PairedHintValViz callback, wired in release.py), with the generated panel
+# repeated once per static-hint strength so "is there an effect at all" is readable
+# at a glance instead of inferred from a with/without pair.
 #   VIZ_IDX="0 5"  -> draw exactly those entries of the sorted-uuid val set
 #                     (numbers from run_infer_e5.py's scenes.tsv `idx` column)
 #   VIZ_N=2        -> else: first N of the val set
 #   VIZ_SCENES=/abs/dir -> optional curated {video,hdmap,static_recon,caption}/
 #                          <cam>/<uuid>.* dir (symlinks fine); idx/N apply to it
 #   VIZ_ENABLED=false -> turn it off
+#   VIZ_SWEEP="0 1 2 3" -> strengths to render; keep 0 and 1, they are the reference
+#                          points the rest of the row is read against
+#   VIZ_SWEEP_AXIS=guidance -> sweep the CFG scale instead of the input-side hint
+#                          scale. Do not sweep both: they are different levers
+#                          (input injection vs. output extrapolation) and varying
+#                          them together makes the row unreadable.
 VIZ_ENABLED="${VIZ_ENABLED:-true}"
 VIZ_N="${VIZ_N:-1}"
 VIZ_IDX="${VIZ_IDX:-1}"   # selected scene: val-set index 1 (from scenes.tsv)
 VIZ_SCENES="${VIZ_SCENES:-}"
+VIZ_SWEEP="${VIZ_SWEEP:-0 1 2 3}"
+VIZ_SWEEP_AXIS="${VIZ_SWEEP_AXIS:-static_scale}"
 VIZ_ARGS=("trainer.callbacks.paired_hint_val_viz.enabled=${VIZ_ENABLED}")
 if [[ -n "${VIZ_IDX}" ]]; then
   VIZ_ARGS+=("trainer.callbacks.paired_hint_val_viz.scene_indices=[$(echo "${VIZ_IDX}" | tr ' ' ',')]")
 else
   VIZ_ARGS+=("trainer.callbacks.paired_hint_val_viz.num_samples=${VIZ_N}")
 fi
+VIZ_ARGS+=("trainer.callbacks.paired_hint_val_viz.sweep_axis=${VIZ_SWEEP_AXIS}")
+VIZ_ARGS+=("trainer.callbacks.paired_hint_val_viz.sweep_values=[$(echo "${VIZ_SWEEP}" | tr ' ' ',')]")
 [[ -n "${VIZ_SCENES}" ]] && VIZ_ARGS+=("trainer.callbacks.paired_hint_val_viz.scenes_data_root=${VIZ_SCENES}")
 
 echo "[$(hostname)] starting torchrun: experiment=${EXPERIMENT}, args=${TORCHRUN_ARGS[*]}"
@@ -341,15 +381,16 @@ case "${EXPERIMENT}" in
     # DiT alongside hdmap (post-training/omnidreams/experiments/causal/release.py:273-393).
     # Expects DATA_ROOT_PATH/static_recon/<camera>/<uuid>.mp4 on disk
     # (LocalMultiviewVideoDataset.static_recon_subdir default, unpatched).
-    # Own job.name so checkpoints don't collide with your E1 runs.
+    # Own job.name (JOB_NAME_E4, versioned like JOB_NAME) so checkpoints don't collide
+    # with your E1 runs or with an earlier, differently-configured E4 run.
     python -m torch.distributed.run "${TORCHRUN_ARGS[@]}" \
       --no-python "${WRAP}" python -m scripts.train \
       --config=omnidreams/_src/omnidreams/configs/causal_cosmos2/config.py \
       -- experiment=causal_cosmos2_2B_single_view_chunk2_t24_hdmap_static_recon_vae \
-      job.name=argo_front_10fps_static_recon \
+      "${JOB_NAME_E4}" \
       model.config.fsdp_shard_size=8 \
       model_parallel.context_parallel_size=8 \
-      "${DROPOUT_RATE}" \
+      "${DROPOUT_RATE}" "${TEXT_DROPOUT_RATE}" \
       "${VIZ_ARGS[@]}" \
       "${RUN_VALIDATION}" "${RUN_VALIDATION_ON_START}" "${VALIDATION_ITER}" "${MAX_VAL_ITER}" \
       "${DATA_ROOT}" "${VAL_DATA_ROOT}" "${VAL_HOLDOUT_FRAC}" "${TRAIN_HOLDOUT_FRAC}" "${RESOLUTION}" "${VAL_RESOLUTION}" "${FPS_DOWNSAMPLE}" "${REPEAT}" "${MAX_ITER}" "${SAVE_ITER}" "${CYCLE_LENGTHS}" "$@"
@@ -373,7 +414,7 @@ case "${EXPERIMENT}" in
       "${JOB_NAME}" \
       model.config.fsdp_shard_size=8 \
       model_parallel.context_parallel_size=8 \
-      "${DROPOUT_RATE}" \
+      "${DROPOUT_RATE}" "${TEXT_DROPOUT_RATE}" \
       "${VIZ_ARGS[@]}" \
       "${RUN_VALIDATION}" "${RUN_VALIDATION_ON_START}" "${VALIDATION_ITER}" "${MAX_VAL_ITER}" \
       "${DATA_ROOT}" "${VAL_DATA_ROOT}" "${VAL_HOLDOUT_FRAC}" "${TRAIN_HOLDOUT_FRAC}" "${RESOLUTION}" "${VAL_RESOLUTION}" "${FPS_DOWNSAMPLE}" "${REPEAT}" "${MAX_ITER}" "${SAVE_ITER}" "${CYCLE_LENGTHS}" "$@"

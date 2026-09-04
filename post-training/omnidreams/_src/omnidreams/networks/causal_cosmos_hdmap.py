@@ -17,6 +17,7 @@ from omnidreams._src.imaginaire.utils import distributed
 from omnidreams._src.imaginaire.utils.context_parallel import cat_outputs_cp, cat_outputs_cp_with_grad
 from omnidreams._src.predict2.conditioner import DataType
 from omnidreams._src.predict2.networks.minimal_v4_dit import PatchEmbed
+from omnidreams._src.omnidreams.utils.hint_scale import hint_log_due, log_hint_ratios, tensor_norm
 from omnidreams._src.omnidreams.networks.causal_cosmos import (
     DEBUG,
     CosmosCausalDiT,
@@ -51,9 +52,14 @@ class CosmosCausalHdmapDiT(CosmosCausalDiT):
         hint_channels: dict[str, int] | None = None,
         additional_concat_ch: int = 16,
         additional_init_method: str = "random_init",
+        hint_log_every: int = 0,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
+
+        # >0 logs ||hint||/||x|| every N training forwards (hint_log_due/log_hint_ratios).
+        # 0 (default) is silent, so existing experiments are unchanged.
+        self.hint_log_every = hint_log_every
 
         # Back-compat: single-hint callers configure via additional_concat_ch
         # (keeps existing hdmap-only experiment configs unchanged).
@@ -89,6 +95,19 @@ class CosmosCausalHdmapDiT(CosmosCausalDiT):
                 for hint_key, ch in self.extra_hint_channels.items()
             }
         )
+
+        # Inference-only, per-hint conditioning scale — same contract as
+        # MinimalV1LVGDiTHdmapConcat.hint_scales (see omnidreams/utils/hint_scale.py):
+        # a plain dict of Python floats, nothing trained, nothing checkpointed, and an
+        # unset key leaves the forward pass bit-identical. Kept in sync between the two
+        # nets so the validation sweep works for the causal student as well as the
+        # bidirectional teacher.
+        #
+        # Python floats stay weak-typed in torch, so `scale * emb` on a bf16 embedding
+        # stays bf16; a float32 tensor scalar here would promote it and re-trip the
+        # dtype mismatch handled in forward().
+        self.hint_scales: dict[str, float] = {}
+
         self._init_additional_patch_embeddings()
 
     def init_weights(self) -> None:
@@ -134,15 +153,38 @@ class CosmosCausalHdmapDiT(CosmosCausalDiT):
             "control_input_hdmap_bbox": control_input_hdmap_bbox,
             "control_input_static_recon": control_input_static_recon,
         }
+        # Same shape as MinimalV1LVGDiTHdmapConcat._add_hint_embeddings: sum each branch
+        # in and release it before computing the next, keeping only scalar norms, so the
+        # diagnostic costs no extra activation memory.
+        log_due = hint_log_due(self)
+        hint_norms: dict[str, float] = {}
+        x_norm = tensor_norm(x_B_T_H_W_D) if log_due else 0.0
+
         if getattr(self, "additional_patch_embedding", None) is not None:
             hint_value = hint_values["control_input_hdmap_bbox"]
             assert hint_value is not None, "control_input_hdmap_bbox must be provided when the hdmap branch is enabled"
-            x_B_T_H_W_D = x_B_T_H_W_D + self.additional_patch_embedding(hint_value)
+            hint_emb = self.additional_patch_embedding(hint_value)
+            if log_due:
+                hint_norms[_LEGACY_HINT_KEY] = tensor_norm(hint_emb)
+            x_B_T_H_W_D = self._add_scaled_hint(x_B_T_H_W_D, _LEGACY_HINT_KEY, hint_emb)
         for hint_key, embed in self.additional_hint_patch_embeddings.items():
             hint_value = hint_values.get(hint_key)
             assert hint_value is not None, f"{hint_key} must be provided since it is a configured hint branch"
-            x_B_T_H_W_D = x_B_T_H_W_D + embed(hint_value)
+            hint_emb = embed(hint_value)
+            if log_due:
+                hint_norms[hint_key] = tensor_norm(hint_emb)
+            x_B_T_H_W_D = self._add_scaled_hint(x_B_T_H_W_D, hint_key, hint_emb)
+
+        if log_due:
+            log_hint_ratios(self, x_norm, hint_norms)
         return x_B_T_H_W_D
+
+    def _add_scaled_hint(self, x_B_T_H_W_D: torch.Tensor, hint_key: str, hint_emb: torch.Tensor) -> torch.Tensor:
+        """x + scale * hint_emb, skipping the multiply entirely at the 1.0 default."""
+        scale = getattr(self, "hint_scales", {}).get(hint_key, 1.0)
+        if scale == 1.0:
+            return x_B_T_H_W_D + hint_emb
+        return x_B_T_H_W_D + scale * hint_emb
 
     def forward(
         self,

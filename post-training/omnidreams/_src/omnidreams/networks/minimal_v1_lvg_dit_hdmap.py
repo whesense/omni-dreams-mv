@@ -12,6 +12,7 @@ from torch.distributed._composable.fsdp import fully_shard
 from omnidreams._src.imaginaire.utils import log
 from omnidreams._src.predict2.conditioner import DataType
 from omnidreams._src.predict2.networks.minimal_v4_dit import MiniTrainDIT, PatchEmbed
+from omnidreams._src.omnidreams.utils.hint_scale import hint_log_due, log_hint_ratios, tensor_norm
 
 # See causal_cosmos_hdmap.py: the legacy hdmap branch keeps the module name
 # `additional_patch_embedding` (checkpoint-key compatible); every other hint
@@ -29,11 +30,15 @@ class MinimalV1LVGDiTHdmapConcat(MiniTrainDIT):
         hint_channels: dict[str, int] | None = None,
         additional_concat_ch: int = None,
         additional_init_method: str = "random_init",
+        hint_log_every: int = 0,
         **kwargs,
     ):
         assert "in_channels" in kwargs, "in_channels must be provided"
         kwargs["in_channels"] += 1  # Add 1 for the condition mask
         self.timestep_scale = timestep_scale
+        # >0 logs ||hint||/||x|| every N training forwards (hint_log_due/log_hint_ratios).
+        # 0 (default) is silent, so existing experiments are unchanged.
+        self.hint_log_every = hint_log_every
 
         # remove num_layers from kwargs
         if "num_layers" in kwargs:
@@ -131,16 +136,31 @@ class MinimalV1LVGDiTHdmapConcat(MiniTrainDIT):
             "control_input_hdmap_bbox": control_input_hdmap_bbox,
             "control_input_static_recon": control_input_static_recon,
         }
+        # Each branch is summed in and released before the next is computed; only the
+        # (scalar) norms are kept, so the diagnostic costs no extra activation memory.
+        # Norms are taken before scaling: this reads what the branch actually learned,
+        # which a sweep's inference-only scale would otherwise disguise.
+        log_due = hint_log_due(self)
+        hint_norms: dict[str, float] = {}
+        x_norm = tensor_norm(x_B_T_H_W_D) if log_due else 0.0
+
         if getattr(self, "additional_patch_embedding", None) is not None:
             hint_value = hint_values["control_input_hdmap_bbox"]
             assert hint_value is not None, "control_input_hdmap_bbox must be provided when the hdmap branch is enabled"
-            x_B_T_H_W_D = self._add_scaled_hint(
-                x_B_T_H_W_D, _LEGACY_HINT_KEY, self.additional_patch_embedding(hint_value)
-            )
+            hint_emb = self.additional_patch_embedding(hint_value)
+            if log_due:
+                hint_norms[_LEGACY_HINT_KEY] = tensor_norm(hint_emb)
+            x_B_T_H_W_D = self._add_scaled_hint(x_B_T_H_W_D, _LEGACY_HINT_KEY, hint_emb)
         for hint_key, embed in self.additional_hint_patch_embeddings.items():
             hint_value = hint_values.get(hint_key)
             assert hint_value is not None, f"{hint_key} must be provided since it is a configured hint branch"
-            x_B_T_H_W_D = self._add_scaled_hint(x_B_T_H_W_D, hint_key, embed(hint_value))
+            hint_emb = embed(hint_value)
+            if log_due:
+                hint_norms[hint_key] = tensor_norm(hint_emb)
+            x_B_T_H_W_D = self._add_scaled_hint(x_B_T_H_W_D, hint_key, hint_emb)
+
+        if log_due:
+            log_hint_ratios(self, x_norm, hint_norms)
         return x_B_T_H_W_D
 
     def _add_scaled_hint(self, x_B_T_H_W_D: torch.Tensor, hint_key: str, hint_emb: torch.Tensor) -> torch.Tensor:

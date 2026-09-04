@@ -28,6 +28,8 @@ from omnidreams._src.predict2.models.text2world_model_rectified_flow import (
 from omnidreams._src.predict2.schedulers.rectified_flow import RectifiedFlow
 from omnidreams._src.predict2.utils.dtensor_helper import DTensorFastEmaModelUpdater, broadcast_dtensor_model_states
 from omnidreams._src.predict2_multiview.models.multiview_vid2vid_model_rectified_flow import preprocess_databatch
+from omnidreams._src.omnidreams.utils.hint_scale import STATIC_RECON_KEY as STATIC_RECON_HINT_KEY
+from omnidreams._src.omnidreams.utils.hint_scale import hint_scale
 from omnidreams._src.omnidreams.utils.misc import sync_timer
 
 NUM_CONDITIONAL_FRAMES_KEY: str = "num_conditional_frames"
@@ -300,8 +302,74 @@ class CausalJointCosmosModel(Text2WorldModelRectifiedFlow):
         t_B_T = t_B_T.reshape(batch_size, num_frames)
         return t_B_T
 
+    def text_conditioning_disabled(self) -> bool:
+        """True when the text embedder is trained at dropout ~1.0, i.e. text is switched off.
+
+        Such a model has no conditional text mode at all: the conditioner zeroes the
+        embedding in every branch (see conditioner.conditional_dropout_rate), so the
+        caption's content never reaches the network.
+        """
+        embedders = getattr(getattr(self, "conditioner", None), "embedders", None)
+        if not embedders or "text" not in embedders:
+            return False
+        return embedders["text"].dropout_rate >= 1.0 - 1e-4
+
     def inplace_compute_text_embeddings_online(self, data_batch: dict[str, torch.Tensor]):
+        # When text is switched off, running the 7B text encoder every step produces an
+        # embedding the conditioner immediately zeroes — pure waste. Substitute zeros of
+        # the shape the encoder itself produced, instead of deriving that shape from
+        # config (which depends on the encoder and its concat strategy, and would be a
+        # silent shape bug if wrong): the first call still runs the encoder, and only
+        # a batch size already seen is served from the cache. Anything unexpected —
+        # a new batch size, a missing video tensor — falls back to the real encoder.
+        zero_text = self.text_conditioning_disabled()
+        # The cache is keyed by the *video* batch size, because that is the only thing
+        # available on the fast path (the whole point is not to have run the encoder
+        # yet). The store below therefore keys by the same quantity, and refuses to
+        # cache at all if the encoder's own batch dim disagrees with it — otherwise
+        # store and lookup would never meet and the shortcut would be a silent no-op.
+        video = data_batch.get(self.input_data_key) if zero_text else None
+        batch_size = video.shape[0] if torch.is_tensor(video) else None
+        if zero_text and batch_size is not None:
+            spec = getattr(self, "_zero_text_emb_spec", {}).get(batch_size)
+            if spec is not None:
+                seq_len, channels, dtype = spec
+                data_batch["t5_text_embeddings"] = torch.zeros(
+                    (batch_size, seq_len, channels), dtype=dtype, device="cuda"
+                )
+                data_batch["t5_text_mask"] = torch.ones(batch_size, seq_len, device="cuda")
+                return
+
         text_embeddings = self.text_encoder.compute_text_embeddings_online(data_batch, self.input_caption_key)
+        # is_tensor guard: a sibling model family returns a dict here, and this cache
+        # only knows how to rebuild a plain [B, S, C] tensor.
+        if zero_text and torch.is_tensor(text_embeddings) and text_embeddings.ndim == 3:
+            if batch_size != text_embeddings.shape[0]:
+                # Warn once rather than every step: the run is still correct, it just
+                # keeps paying for the 7B encoder to produce an embedding that gets
+                # zeroed. Nothing in this repo's configs hits it (one caption per
+                # sample), but a per-view caption layout would.
+                if not getattr(self, "_zero_text_cache_warned", False):
+                    self._zero_text_cache_warned = True
+                    log.warning(
+                        f"text conditioning is off (dropout 1.0) but the zero-embedding cache is "
+                        f"unusable: text encoder returned batch {text_embeddings.shape[0]} while "
+                        f"{self.input_data_key} has batch {batch_size}. Falling back to running the "
+                        "encoder every step."
+                    )
+            else:
+                if not hasattr(self, "_zero_text_emb_spec"):
+                    self._zero_text_emb_spec = {}
+                self._zero_text_emb_spec[batch_size] = (
+                    text_embeddings.shape[1],
+                    text_embeddings.shape[2],
+                    text_embeddings.dtype,
+                )
+                log.info(
+                    f"text conditioning is off (dropout 1.0): caching zero text embeddings "
+                    f"{tuple(text_embeddings.shape)} for batch size {batch_size}, "
+                    "skipping the text encoder from here on"
+                )
         data_batch["t5_text_embeddings"] = text_embeddings
         data_batch["t5_text_mask"] = torch.ones(text_embeddings.shape[0], text_embeddings.shape[1], device="cuda")
 
@@ -539,13 +607,19 @@ class CausalJointCosmosModel(Text2WorldModelRectifiedFlow):
                 epsilon_B_C_T_H_W, x0_B_C_T_H_W, sigmas
             )
 
-            vt_pred_B_C_T_H_W = self.denoise(xt_B_C_T_H_W, timesteps, condition, noise=epsilon_B_C_T_H_W)
-
             time_weights_B = self.rectified_flow.train_time_weight(timesteps, self.flow_matching_kwargs)
-            per_instance_loss = torch.mean(
-                (vt_pred_B_C_T_H_W - vt_B_C_T_H_W) ** 2, dim=list(range(1, vt_pred_B_C_T_H_W.dim()))
+
+            def _loss_from(pred_B_C_T_H_W):
+                per_instance_loss = torch.mean(
+                    (pred_B_C_T_H_W - vt_B_C_T_H_W) ** 2, dim=list(range(1, pred_B_C_T_H_W.dim()))
+                )
+                return torch.mean(time_weights_B * per_instance_loss)
+
+            vt_pred_B_C_T_H_W = self.denoise(xt_B_C_T_H_W, timesteps, condition, noise=epsilon_B_C_T_H_W)
+            loss = _loss_from(vt_pred_B_C_T_H_W)
+            loss_no_static = self._val_loss_without_static_hint(
+                _loss_from, xt_B_C_T_H_W, timesteps, condition, epsilon_B_C_T_H_W
             )
-            loss = torch.mean(time_weights_B * per_instance_loss)
         elif self.noise_scheme == "diffusion_forcing":
             t_B_T = self.sample_train_time(batch_size, num_frames, x0_B_C_T_H_W.shape)
 
@@ -565,21 +639,73 @@ class CausalJointCosmosModel(Text2WorldModelRectifiedFlow):
                 epsilon_B_C_T_H_W, x0_B_C_T_H_W, sigmas_B_T
             )
 
-            vt_pred_B_C_T_H_W = self.denoise(xt_B_C_T_H_W, timesteps_B_T, condition, noise=epsilon_B_C_T_H_W)
-
             time_weights_B_T = self.rectified_flow.train_time_weight(
                 timesteps_B_T.reshape(-1, 1), self.flow_matching_kwargs
             ).reshape(batch_size, -1)
-            per_instance_loss = torch.mean((vt_pred_B_C_T_H_W - vt_B_C_T_H_W) ** 2, dim=[1, 3, 4])
-            loss = torch.mean(time_weights_B_T * per_instance_loss)
+
+            def _loss_from(pred_B_C_T_H_W):
+                per_instance_loss = torch.mean((pred_B_C_T_H_W - vt_B_C_T_H_W) ** 2, dim=[1, 3, 4])
+                return torch.mean(time_weights_B_T * per_instance_loss)
+
+            vt_pred_B_C_T_H_W = self.denoise(xt_B_C_T_H_W, timesteps_B_T, condition, noise=epsilon_B_C_T_H_W)
+            loss = _loss_from(vt_pred_B_C_T_H_W)
+            loss_no_static = self._val_loss_without_static_hint(
+                _loss_from, xt_B_C_T_H_W, timesteps_B_T, condition, epsilon_B_C_T_H_W
+            )
         else:
             raise NotImplementedError(f"validation_step not implemented for noise_scheme: {self.noise_scheme}")
 
         output_batch = {
             "val_flow_loss": loss.detach(),
         }
+        if loss_no_static is not None:
+            output_batch["val_flow_loss_no_static"] = loss_no_static
+            # The gap is the metric that matters: it is how much the static-recon hint
+            # is actually worth to the model right now. Near zero means the branch is
+            # being ignored, however good the sample strips happen to look.
+            output_batch["val_static_hint_gain"] = loss_no_static - loss.detach()
 
         return output_batch, loss
+
+    @torch.no_grad()
+    def _val_loss_without_static_hint(self, loss_fn, xt_B_C_T_H_W, timesteps, condition, epsilon_B_C_T_H_W):
+        """Re-run the same validation forward with the static-recon branch silenced.
+
+        Everything else — the noised latent, the timesteps, the noise, the hdmap hint,
+        the conditioning frames — is held fixed, so the difference between this loss and
+        `val_flow_loss` is attributable to the static-recon hint alone.
+
+        Silencing is done with the inference-only `hint_scales` knob rather than by
+        zeroing the latent: the hint PatchEmbed is bias-free, so a zeroed contribution
+        and a zeroed latent are indistinguishable, and this way needs no surgery on the
+        frozen condition dataclass.
+
+        Returns None when the net has no static-recon branch, which is what makes this a
+        no-op for every experiment except E4/E5.
+
+        A failure here disables the metric for the rest of the run rather than taking
+        training down with it: this is a diagnostic, and validation raising would kill
+        the job.
+        """
+        if getattr(self, "_static_hint_val_disabled", False):
+            return None
+        net = getattr(self, "net", None)
+        branches = getattr(net, "additional_hint_patch_embeddings", None)
+        if not branches or STATIC_RECON_HINT_KEY not in branches:
+            return None
+        if getattr(net, "hint_scales", None) is None:
+            return None
+        try:
+            with hint_scale(self, 0.0, STATIC_RECON_HINT_KEY):
+                pred = self.denoise(xt_B_C_T_H_W, timesteps, condition, noise=epsilon_B_C_T_H_W)
+            return loss_fn(pred).detach()
+        except Exception as e:
+            # Every rank hits the same code path on the same shapes, so this either fails
+            # everywhere or nowhere — disabling it locally cannot desync the collectives
+            # in the validation loop that follows.
+            self._static_hint_val_disabled = True
+            log.exception(f"static-hint val loss disabled for this run: {e!r}")
+            return None
 
     # ----------------------------- Inference -----------------------------
     def _initialize_kv_cache(self, batch_size, dtype, device, n_steps=1, use_uncond_kvcache=False):

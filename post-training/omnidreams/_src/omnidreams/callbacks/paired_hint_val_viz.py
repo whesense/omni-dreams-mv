@@ -2,15 +2,30 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """In-training validation callback: labeled GT / HD-map / static-recon /
-generated comparison videos.
+generated comparison videos, swept over the static-recon hint's strength.
 
 Once per selected validation round it renders the first ``num_samples`` clips of
 a curated scene set (``scenes_data_root``, defaulting to the run's val data
-root), running the *live* model's own generation twice — once with the real
-static-recon hint, once with its post-VAE latent zeroed (exactly the model's
-trained dropout) — and stacks GT | HD-map | static-recon | generated into one
-captioned strip (see ``panel_labels.label_and_stack_panels``), writing it to
+root), running the *live* model's own generation once per value of
+``sweep_values`` and stacking
+GT | HD-map | static-recon | generated x0 | x1 | x2 | x3 into one captioned strip
+(see ``panel_labels.label_and_stack_panels``), written to
 ``{job.path_local}/PairedHintValViz/`` (and Weights & Biases when online).
+
+The sweep, not a with/without pair, is the point: "is there an effect at all" is
+hard to read from two panels and easy to read from a row. How to read it (same as
+``run_jobs/infer_e5_scale.sh``, which does this against a finished checkpoint):
+
+  * background follows static-recon as the scale rises -> the branch learned usable
+    features and is simply too quiet.
+  * artefacts grow but the background stays the model's own -> the branch's
+    representation is weak; turning it up won't fix that.
+  * nothing changes across the row -> the branch is dead.
+
+``x0`` is exactly the old "without static-recon" panel: the hint ``PatchEmbed`` is
+bias-free, so a zeroed contribution is indistinguishable from the zeroed latent the
+model saw under its static dropout. That is why the sweep replaces the pair rather
+than adding to it.
 
 Design notes:
   * Runs in ``on_validation_end`` (once per round), NOT per val step: the
@@ -46,6 +61,7 @@ from omnidreams._src.imaginaire.model import ImaginaireModel
 from omnidreams._src.imaginaire.utils import distributed, log, misc
 from omnidreams._src.imaginaire.utils.callback import Callback
 from omnidreams._src.imaginaire.visualize.video import save_img_or_video
+from omnidreams._src.omnidreams.utils.hint_scale import hint_scale
 from omnidreams._src.omnidreams.utils.panel_labels import label_and_stack_panels
 from omnidreams._src.predict2_multiview.datasets.multiview import collate_fn
 
@@ -150,7 +166,8 @@ class PairedHintValViz(Callback):
         num_conditional_frames: int = 1,
         fps: int = 10,
         panel_width: int = 640,
-        save_without_static: bool = True,
+        sweep_axis: str = "static_scale",
+        sweep_values: list[float] | None = None,
         scenes_data_root: str | None = None,
         scene_indices: list[int] | None = None,
         save_dir: str = "PairedHintValViz",
@@ -168,7 +185,16 @@ class PairedHintValViz(Callback):
         self.num_conditional_frames = num_conditional_frames
         self.fps = fps
         self.panel_width = panel_width
-        self.save_without_static = save_without_static
+        # "static_scale": vary the hint branch's contribution at the input (hint_scales).
+        # "guidance": vary the CFG extrapolation of the output instead. They probe
+        # different things and must not be varied together, or the row means nothing —
+        # whichever axis is swept, the other stays pinned at its configured value.
+        if sweep_axis not in ("static_scale", "guidance"):
+            raise ValueError(f"sweep_axis must be 'static_scale' or 'guidance', got {sweep_axis!r}")
+        self.sweep_axis = sweep_axis
+        # x0 reproduces the old "without static" panel exactly, so keep it in the list:
+        # it is the reference the rest of the row is read against.
+        self.sweep_values = [float(v) for v in (sweep_values if sweep_values else [0.0, 1.0, 2.0, 3.0])]
         self.scenes_data_root = scenes_data_root
         self.save_dir = save_dir
 
@@ -273,20 +299,14 @@ class PairedHintValViz(Callback):
         return (raw[key].detach().float() / 127.5 - 1.0).clamp(-1.0, 1.0).cpu()
 
     def _generate(
-        self, model: ImaginaireModel, data_batch: dict, zero_static_latent: bool = False
+        self, model: ImaginaireModel, data_batch: dict, guidance: float | None = None
     ) -> tuple[torch.Tensor, torch.Tensor]:
         model.kv_cache1 = None
         model.kv_cache2 = None
         raw_data, x0, _ = model.get_data_and_condition(data_batch)
-        if zero_static_latent and STATIC_KEY in data_batch:
-            # Reproduce the model's trained static-recon dropout exactly: zero
-            # the post-VAE latent (random_dropout_input multiplies it by 0; the
-            # hint PatchEmbed is bias-free so a zero latent == no signal). NOT a
-            # VAE-encoded black frame, which is a nonzero OOD input.
-            data_batch[STATIC_KEY] = torch.zeros_like(data_batch[STATIC_KEY])
         sample = model.generate_samples_from_batch(
             data_batch,
-            guidance=self.guidance,
+            guidance=self.guidance if guidance is None else guidance,
             shift=self.shift,
             state_shape=x0.shape[1:],
             n_sample=x0.shape[0],
@@ -307,37 +327,47 @@ class PairedHintValViz(Callback):
         cap = raw.get("ai_caption", [[""]])
         cap = cap[0] if cap else ""
         cap = cap[0] if isinstance(cap, (list, tuple)) and cap else str(cap)
+        sweep = " ".join(f"{v:g}" for v in self.sweep_values)
+        # The swept quantity lives in the per-panel labels; the caption carries only the
+        # settings held fixed across the row, so `cfg=` would be a lie when it is the
+        # thing being swept.
+        pinned = "" if self.sweep_axis == "guidance" else f"cfg={self.guidance} "
         caption = (
-            f"iter {iteration} · scene {scene} · cfg={self.guidance} "
-            f"steps={self.num_steps} cond-frames={self.num_conditional_frames}  |  {cap}"
+            f"iter {iteration} · scene {scene} · {pinned}"
+            f"steps={self.num_steps} cond-frames={self.num_conditional_frames} "
+            f"· {self.sweep_axis} sweep={sweep}  |  {cap}"
         ).strip()
         log.info(f"PairedHintValViz: iter {iteration} sample {sample_idx} scene={scene} prompt={cap[:100]!r}")
         scene_slug = _slug(scene)
 
-        with_batch = {k: (v.clone() if torch.is_tensor(v) else v) for k, v in prepared.items()}
-        video_with, gt = self._generate(model, with_batch)
+        # Same seed / steps / inputs for every panel, so the only thing that varies across
+        # the row is how loudly the static-recon hint is injected (or amplified). The
+        # batch is re-cloned per panel because get_data_and_condition VAE-encodes the
+        # hints in place and generation mutates what it is handed.
+        panels, labels, gt = [], [], None
+        for value in self.sweep_values:
+            batch = {k: (v.clone() if torch.is_tensor(v) else v) for k, v in prepared.items()}
+            if self.sweep_axis == "guidance":
+                video, gt = self._generate(model, batch, guidance=value)
+                labels.append(f"generated (cfg {value:g})")
+            else:
+                with hint_scale(model, value, STATIC_KEY):
+                    video, gt = self._generate(model, batch)
+                # x0 is exactly the trained static-free mode: the hint PatchEmbed is
+                # bias-free, so a zeroed contribution is indistinguishable from the
+                # zeroed latent the model saw under its static dropout.
+                labels.append(f"generated (static x{value:g})")
+            panels.append(video)
+
         self._save(
-            [gt, hdmap_viz, static_viz, video_with],
-            ["GT", "HD-map", "static-recon", "generated (HD-map + static-recon)"],
+            [gt, hdmap_viz, static_viz, *panels],
+            ["GT", "HD-map", "static-recon", *labels],
             caption,
             iteration,
             sample_idx,
             scene_slug,
-            "with_static",
+            f"{self.sweep_axis}_sweep",
         )
-
-        if self.save_without_static:
-            without_batch = {k: (v.clone() if torch.is_tensor(v) else v) for k, v in prepared.items()}
-            video_without, _ = self._generate(model, without_batch, zero_static_latent=True)
-            self._save(
-                [gt, hdmap_viz, video_without],
-                ["GT", "HD-map", "generated (HD-map only)"],
-                caption,
-                iteration,
-                sample_idx,
-                scene_slug,
-                "without_static",
-            )
 
     def _save(self, panels, labels, caption, iteration, sample_idx, scene_slug, variant) -> None:
         # Global rank-0 only. Every other rank generated its own (identical)

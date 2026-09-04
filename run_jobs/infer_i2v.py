@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
 import os
 
 import torch
@@ -17,6 +16,7 @@ from omnidreams._src.omnidreams.inference.inference_i2v import (
     NUM_CONDITIONAL_FRAMES_KEY,
     _DEFAULT_NEGATIVE_PROMPT,
 )
+from omnidreams._src.omnidreams.utils.hint_scale import STATIC_RECON_KEY, hint_scale
 from omnidreams._src.omnidreams.utils.panel_labels import label_and_stack_panels
 from omnidreams._src.omnidreams.utils.model_loader import (
     load_model_from_checkpoint,
@@ -262,31 +262,6 @@ def parse_arguments() -> tuple[argparse.Namespace, list[str]]:
     return args, unknown
 
 
-STATIC_RECON_KEY = "control_input_static_recon"
-
-
-@contextlib.contextmanager
-def _static_hint_scale(model, scale: float):
-    """Temporarily scale the static-recon branch's contribution inside the DiT.
-
-    Writes MinimalV1LVGDiTHdmapConcat.hint_scales, which _add_hint_embeddings reads
-    per hint key. Restored on exit so a sweep can't leak into the next sample.
-    """
-    net = getattr(model, "net", None)
-    scales = getattr(net, "hint_scales", None)
-    if scales is None:
-        raise RuntimeError(
-            "net has no `hint_scales`: this checkout's MinimalV1LVGDiTHdmapConcat predates "
-            "--static_hint_scales. Failing loudly rather than rendering a sweep of identical "
-            "panels — check OMNI_ROOT points at the tree that has the hint-scale support."
-        )
-    prev = dict(scales)
-    scales[STATIC_RECON_KEY] = float(scale)
-    try:
-        yield
-    finally:
-        scales.clear()
-        scales.update(prev)
 
 
 def _pixel_to_pm1(x: torch.Tensor) -> torch.Tensor:
@@ -388,7 +363,7 @@ def _compare_one_sample(i2v_cli, idx: int, target_batch: dict, args, rank0: bool
         # are attributable to the hint's strength alone.
         for scale in scales:
             log.info(f"[compare_static_recon] sample {idx}: generating at static-hint scale {scale:g}")
-            with _static_hint_scale(i2v_cli.model, scale):
+            with hint_scale(i2v_cli.model, scale):
                 video = i2v_cli.generate_from_batch(_fresh_batch(), **gen_kwargs)
             generated.append((f"generated (static x{scale:g})", video))
 

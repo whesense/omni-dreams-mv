@@ -15,6 +15,10 @@ AdamWConfig = L(get_base_optimizer)(
     optim_type="adamw",
     eps=1e-8,
     fused=True,
+    # 1.0 == single param group, i.e. exactly the previous behaviour. Raise it to give
+    # freshly-added zero-init hint branches their own faster group (weight_decay=0) so a
+    # short fine-tune can actually train them — see get_base_optimizer.
+    hint_lr_multiplier=1.0,
 )
 
 FusedAdamWConfig: LazyDict = L(get_base_optimizer)(
