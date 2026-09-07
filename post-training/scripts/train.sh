@@ -45,76 +45,45 @@ case "$STAGE" in
 esac
 
 # ------------------------------- knobs ---------------------------------------
-MOCK="${MOCK:-0}"
-
 DATA_ROOT="${DATA_ROOT:-/home/jovyan/datasets/autonomous_vision/omnidreams_mv/av2}"
 NPROC="${NPROC:-8}"
 MASTER_PORT="${MASTER_PORT:-12347}"
 
-export IMAGINAIRE_OUTPUT_ROOT="${IMAGINAIRE_OUTPUT_ROOT:-$REPO/outputs}"
-export HF_HOME="$BASE/.cache/huggingface"
-export WANDB_MODE="${WANDB_MODE:-disabled}"
-export WANDB_DISABLED="${WANDB_DISABLED:-true}"
-export OMNI_CACHE_DIR="$BASE/.cache/omni-dreams"
-
 FSDP_SHARD="${FSDP_SHARD:-8}"
-CP="${CP:-1}"
+CP="${CP:-8}"
 
 RES_H="${RES_H:-704}"; RES_W="${RES_W:-1280}"
 FPS_DS="${FPS_DS:-1}"
 REPEAT="${REPEAT:-10}"
 MAX_ITER="${MAX_ITER:-10000}"
-SAVE_ITER="${SAVE_ITER:-1000}"
-RUN_VALIDATION="${RUN_VALIDATION:-False}"
-
-# --------------------------- mock (smoke) profile ----------------------------
-# One GPU, low resolution, two iterations, checkpoint saved at the last iteration
-# so the next stage has a parent to resume from. Job names get a _mock suffix to
-# keep smoke checkpoints out of the real training tree.
-MOCK_SUFFIX=""
-if [ "$MOCK" = "1" ]; then
-  MOCK_SUFFIX="_mock"
-  DATA_ROOT="${DATA_ROOT_MOCK:-$REPO/data}"
-  NPROC=1; FSDP_SHARD=1; CP=1
-  RES_H="${RES_H_MOCK:-256}"; RES_W="${RES_W_MOCK:-448}"
-  MAX_ITER="${MAX_ITER_MOCK:-2}"
-  SAVE_ITER="${SAVE_ITER_MOCK:-2}"
-  RUN_VALIDATION=False
-fi
-
-JOB_NAME="${JOB_NAME:-${EXP}${MOCK_SUFFIX}}"
+SAVE_ITER="${SAVE_ITER:-500}"
+RUN_VALIDATION="${RUN_VALIDATION:-True}"
+VALIDATION_ITER="${VALIDATION_ITER:-100}"
+MAX_VAL_ITER="${MAX_VAL_ITER:-8}"
+JOB_NAME="${JOB_NAME:-${EXP}${JOB_SUFFIX:-}}"
 EXTRA_OVERRIDES=()
-if [ "$MOCK" = "1" ] && [ "${STAGE#l0}" != "$STAGE" ]; then
-  EXTRA_OVERRIDES+=("model.config.keep_original_net_dtype=False")
+if [ -n "${EXTRA_ARGS:-}" ]; then
+  EXTRA_OVERRIDES=($EXTRA_ARGS)
 fi
 
+export IMAGINAIRE_OUTPUT_ROOT="${IMAGINAIRE_OUTPUT_ROOT:-$REPO/outputs}"
+export HF_HOME="$BASE/.cache/huggingface"
+export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-0}"
+export WANDB_MODE="${WANDB_MODE:-disabled}"
+export WANDB_DISABLED="${WANDB_DISABLED:-true}"
+export OMNI_CACHE_DIR="$BASE/.cache/omni-dreams"
 
-if [ "$MOCK" = "1" ]; then
-  MOCK_ITER="${MOCK_ITER:-iter_$(printf '%09d' "$MAX_ITER")}"
-  _jobs="$IMAGINAIRE_OUTPUT_ROOT/cosmos_v2_causal_av/omnidreams_mv"
-  _sf_jobs="$IMAGINAIRE_OUTPUT_ROOT/cosmos_diffusion_v2/omnidreams_mv"
-  _mock_ckpt() { echo "$_jobs/${1}_mock/checkpoints/$MOCK_ITER"; }
-  _sf_mock_ckpt() { echo "$_sf_jobs/${1}_mock/checkpoints/$MOCK_ITER"; }
-  export MV_CKPT_STAGE_1A="${MV_CKPT_STAGE_1A:-$(_mock_ckpt mv_1a_view_emb_cosmos2_2B_3frontal)}"
-  export MV_CKPT_STAGE_1B="${MV_CKPT_STAGE_1B:-$(_mock_ckpt mv_1b_crossview_cosmos2_2B_3frontal)}"
-  export MV_CKPT_STAGE_1C_93F="${MV_CKPT_STAGE_1C_93F:-$(_mock_ckpt mv_1c_hdmap_teacher_cosmos2_2B_3frontal_93f)}"
-  export MV_CKPT_STAGE_1C_153F="${MV_CKPT_STAGE_1C_153F:-$(_mock_ckpt mv_1c_hdmap_teacher_cosmos2_2B_3frontal_153f)}"
-  export MV_CKPT_STAGE_1C_189F="${MV_CKPT_STAGE_1C_189F:-$(_mock_ckpt mv_1c_hdmap_teacher_cosmos2_2B_3frontal_189f)}"
-  export MV_CKPT_STAGE_2A_PHASEA="${MV_CKPT_STAGE_2A_PHASEA:-$(_mock_ckpt mv_2a_causal_df_chunk2_cosmos2_2B_3frontal)}"
-  export MV_CKPT_STAGE_2A_PHASEB="${MV_CKPT_STAGE_2A_PHASEB:-$(_mock_ckpt mv_2a_causal_df_chunk2_hdmap_cosmos2_2B_3frontal)}"
-  export MV_CKPT_STAGE_L0A="${MV_CKPT_STAGE_L0A:-$(_sf_mock_ckpt mv_l0_sf_dmd_chunk2_hdmap_3frontal_shortteacher)}"
-else
-  _jobs="$IMAGINAIRE_OUTPUT_ROOT/cosmos_v2_causal_av/omnidreams_mv"
-  _sf_jobs="$IMAGINAIRE_OUTPUT_ROOT/cosmos_diffusion_v2/omnidreams_mv"
-  export MV_CKPT_STAGE_1A="$REPO/outputs/cosmos_v2_causal_av/omnidreams_mv/mv_1a_view_emb_cosmos2_2B_3frontal/checkpoints/iter_000005000"
-  export MV_CKPT_STAGE_1B="${MV_CKPT_STAGE_1B:-}"
-  export MV_CKPT_STAGE_1C_93F="${MV_CKPT_STAGE_1C_93F:-}"
-  export MV_CKPT_STAGE_1C_153F="${MV_CKPT_STAGE_1C_153F:-}"
-  export MV_CKPT_STAGE_1C_189F="${MV_CKPT_STAGE_1C_189F:-}"
-  export MV_CKPT_STAGE_2A_PHASEA="${MV_CKPT_STAGE_2A_PHASEA:-}"
-  export MV_CKPT_STAGE_2A_PHASEB="${MV_CKPT_STAGE_2A_PHASEB:-}"
-  export MV_CKPT_STAGE_L0A="${MV_CKPT_STAGE_L0A:-}"
-fi
+# --------------------------- checkpoint chain --------------------------------
+export MV_CKPT_STAGE_1A="$REPO/outputs/cosmos_v2_causal_av/omnidreams_mv/mv_1a_view_emb_cosmos2_2B_3frontal/checkpoints/iter_000004000"
+# "${MV_CKPT_STAGE_1A:-}"
+export MV_CKPT_STAGE_1B="$REPO/outputs/cosmos_v2_causal_av/omnidreams_mv/mv_1b_crossview_cosmos2_2B_3frontal/checkpoints/iter_000010000"
+# "${MV_CKPT_STAGE_1B:-}"
+export MV_CKPT_STAGE_1C_93F="${MV_CKPT_STAGE_1C_93F:-}"
+export MV_CKPT_STAGE_1C_153F="${MV_CKPT_STAGE_1C_153F:-}"
+export MV_CKPT_STAGE_1C_189F="${MV_CKPT_STAGE_1C_189F:-}"
+export MV_CKPT_STAGE_2A_PHASEA="${MV_CKPT_STAGE_2A_PHASEA:-}"
+export MV_CKPT_STAGE_2A_PHASEB="${MV_CKPT_STAGE_2A_PHASEB:-}"
+export MV_CKPT_STAGE_L0A="${MV_CKPT_STAGE_L0A:-}"
 
 case "$STAGE" in
   1a)              NEED=() ;;
@@ -131,8 +100,8 @@ for v in ${NEED[@]+"${NEED[@]}"}; do
   [ -n "${!v:-}" ] || { echo "$v is not set: stage $STAGE resumes from it" >&2; exit 1; }
 done
 
+# ---------------------------------- env --------------------------------------
 WRAP="$POSTTRAIN/scripts/triton_per_rank_wrap.sh"
-export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-0}"
 
 cd "$POSTTRAIN"
 source ".venv/bin/activate"
@@ -144,6 +113,10 @@ export TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC="${TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC:-180
 export NCCL_DEBUG="${NCCL_DEBUG:-WARN}"
 export COSMOS_INTERNAL=0
 export NVTE_FUSED_ATTN=0
+
+echo "==> stage=$STAGE experiment=$EXP job.name=$JOB_NAME"
+echo "==> nproc=$NPROC fsdp=$FSDP_SHARD cp=$CP res=${RES_H}x${RES_W} max_iter=$MAX_ITER"
+echo "==> data_root=$DATA_ROOT"
 
 # -------------------------------- launch -------------------------------------
 python -m torch.distributed.run \
@@ -161,8 +134,12 @@ python -m torch.distributed.run \
      "dataloader_train.augmentation_config.resolution_hw=[${RES_H},${RES_W}]" \
      "dataloader_train.augmentation_config.fps_downsample_factor=$FPS_DS" \
      "dataloader_train.repeat_factor=$REPEAT" \
+     "dataloader_val.augmentation_config.resolution_hw=[${RES_H},${RES_W}]" \
+     "dataloader_val.augmentation_config.fps_downsample_factor=$FPS_DS" \
      "trainer.max_iter=$MAX_ITER" \
      "trainer.run_validation=$RUN_VALIDATION" \
      "trainer.run_validation_on_start=$RUN_VALIDATION" \
+     "trainer.validation_iter=$VALIDATION_ITER" \
+     "trainer.max_val_iter=$MAX_VAL_ITER" \
      "checkpoint.save_iter=$SAVE_ITER" \
      ${EXTRA_OVERRIDES[@]+"${EXTRA_OVERRIDES[@]}"}

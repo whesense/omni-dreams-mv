@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import contextlib
+import random
 import time
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -118,6 +120,14 @@ class CausalJointCosmosModelConfig(Text2WorldModelRectifiedFlowConfig):
     conditioning_strategy: str = "frame_replace"  # What strategy to use for conditioning
     denoise_replace_gt_frames: bool = False  # Whether to denoise the ground truth frames
     conditional_frames_probs: Optional[Dict[int, float]] = None  # Probability distribution for conditional frames
+    # Validation configs: see docs/validation.md section 1. The val loss is swept over a
+    # fixed grid of diffusion times with seeded noise so that it is comparable across
+    # checkpoints, unlike the training loss which draws t and eps afresh every step.
+    val_timesteps: List[float] = [0.1, 0.25, 0.4, 0.55, 0.7, 0.85, 0.95]  # pre-shift times in [0, 1]
+    val_noise_seed: int = 1234  # base seed; the clip index within the val split is added to it
+    val_num_conditional_frames: Optional[int] = 1  # pin the i2v/t2v coin flip; None keeps the training draw
+    val_staircase: bool = False  # extra pass with a per-block noise ramp (causal stages only)
+    val_staircase_range: Tuple[float, float] = (0.2, 0.9)  # (first block, last block) times for that ramp
 
 
 class CausalJointCosmosModel(Text2WorldModelRectifiedFlow):
@@ -329,10 +339,12 @@ class CausalJointCosmosModel(Text2WorldModelRectifiedFlow):
         if self.config.text_encoder_config is not None and self.config.text_encoder_config.compute_online:
             self.inplace_compute_text_embeddings_online(data_batch)
         # sample views placeholder:
-        data_batch = preprocess_databatch(data_batch, (1, 1))
+        # data_batch = preprocess_databatch(data_batch, (1, 1))
+        data_batch = self.preprocess_views(data_batch)
         self._update_train_stats(data_batch)
         # Get the input data to noise and denoise~(image, video) and the corresponding conditioner.
         _, x0_B_C_T_H_W, condition = self.get_data_and_condition(data_batch)
+        net_kwargs = self.denoise_extra_kwargs(x0_B_C_T_H_W)
 
         # Sample pertubation noise levels and N(0, 1) noises
         epsilon_B_C_T_H_W = torch.randn(x0_B_C_T_H_W.size(), **self.flow_matching_kwargs)
@@ -356,7 +368,7 @@ class CausalJointCosmosModel(Text2WorldModelRectifiedFlow):
                 self.flow_matching_kwargs,
             )
             xt_B_C_T_H_W, vt_B_C_T_H_W = self.rectified_flow.get_interpolation(epsilon_B_C_T_H_W, x0_B_C_T_H_W, sigmas)
-            vt_pred_B_C_T_H_W = self.denoise(xt_B_C_T_H_W, timesteps, condition, noise=epsilon_B_C_T_H_W)
+            vt_pred_B_C_T_H_W = self.denoise(xt_B_C_T_H_W, timesteps, condition, noise=epsilon_B_C_T_H_W, **net_kwargs)
 
             time_weights_B = self.rectified_flow.train_time_weight(timesteps, self.flow_matching_kwargs)
             per_instance_loss = torch.mean(
@@ -469,65 +481,162 @@ class CausalJointCosmosModel(Text2WorldModelRectifiedFlow):
 
         return output_batch, loss
 
+    # ----------------------------- Validation -----------------------------
+    @contextlib.contextmanager
+    def _pinned_rng(self, seed: int):
+        py_state = random.getstate()
+        cpu_state = torch.get_rng_state()
+        cuda_state = torch.cuda.get_rng_state() if torch.cuda.is_available() else None
+        random.seed(seed)
+        torch.manual_seed(seed)
+        try:
+            yield
+        finally:
+            random.setstate(py_state)
+            torch.set_rng_state(cpu_state)
+            if cuda_state is not None:
+                torch.cuda.set_rng_state(cuda_state)
+
+    @contextlib.contextmanager
+    def _pinned_conditional_frames(self, num_frames: Optional[int]):
+        if num_frames is None:
+            yield
+            return
+        n = int(num_frames)
+        pinned = {
+            "conditional_frames_probs": {n: 1.0},
+            "min_num_conditional_frames": n,
+            "max_num_conditional_frames": n,
+            "min_num_conditional_frames_per_view": n,
+            "max_num_conditional_frames_per_view": n,
+            "view_condition_dropout_max": 0,
+        }
+        saved = {k: getattr(self.config, k) for k in pinned if hasattr(self.config, k)}
+        for k in saved:
+            object.__setattr__(self.config, k, pinned[k])
+        try:
+            yield
+        finally:
+            for k, v in saved.items():
+                object.__setattr__(self.config, k, v)
+
+    def preprocess_views(self, data_batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        return preprocess_databatch(data_batch, (1, 1))
+    
+    def denoise_extra_kwargs(self, x0_B_C_T_H_W: torch.Tensor) -> dict:
+        return {}
+
+    def val_block_grid(self, num_frames: int) -> tuple[int, int]:
+        state_t = getattr(self, "state_t", self.config.state_t)
+        n_views = max(1, num_frames // state_t)
+        return n_views, state_t // self.num_frame_per_block
+
+    def expand_val_time(self, level_B_Nb: torch.Tensor, num_frames: int) -> torch.Tensor:
+        batch_size = level_B_Nb.shape[0]
+        n_views, n_blocks = self.val_block_grid(num_frames)
+        assert level_B_Nb.shape[1] == n_blocks, f"expected {n_blocks} blocks, got {level_B_Nb.shape[1]}"
+        t_B_V_Nb_F = level_B_Nb.reshape(batch_size, 1, n_blocks, 1).repeat(1, n_views, 1, self.num_frame_per_block)
+        return t_B_V_Nb_F.reshape(batch_size, num_frames)
+
+    def val_loss_at(self, t_B_T, x0_B_C_T_H_W, condition, epsilon_B_C_T_H_W, net_kwargs=None) -> torch.Tensor:
+        batch_size = x0_B_C_T_H_W.shape[0]
+        timesteps_B_T = self.rectified_flow.get_discrete_timestamp(t_B_T, self.flow_matching_kwargs)
+        sigmas_B_T = self.rectified_flow.get_sigmas(
+            timesteps_B_T.reshape(-1, 1),
+            self.flow_matching_kwargs,
+        ).reshape(batch_size, -1)
+        xt_B_C_T_H_W, vt_B_C_T_H_W = self.rectified_flow.get_interpolation_multiple_timesteps(
+            epsilon_B_C_T_H_W, x0_B_C_T_H_W, sigmas_B_T
+        )
+        vt_pred_B_C_T_H_W = self.denoise(xt_B_C_T_H_W, timesteps_B_T, condition, noise=epsilon_B_C_T_H_W, **(net_kwargs or {}))
+        time_weights_B_T = self.rectified_flow.train_time_weight(
+            timesteps_B_T.reshape(-1, 1), self.flow_matching_kwargs
+        ).reshape(batch_size, -1)
+        per_instance_loss = torch.mean((vt_pred_B_C_T_H_W.float() - vt_B_C_T_H_W.float()) ** 2, dim=[1, 3, 4])
+        return torch.mean(time_weights_B_T * per_instance_loss)
+
     @torch.no_grad()
     def validation_step(
         self, data_batch: dict[str, torch.Tensor], iteration: int
     ) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
-        """
-        Validation step that computes the flow matching loss on held-out data.
-        This provides a consistent metric for monitoring training progress.
+        """Deterministic flow-matching loss on a fixed grid of diffusion times.
+
+        Three things are pinned so the number is comparable between checkpoints:
+        the grid of `t` (`config.val_timesteps` instead of a fresh uniform draw), the
+        noise (seeded on the clip's position in the val split), and the number of
+        conditional frames (`config.val_num_conditional_frames` instead of the
+        `conditional_frames_probs` coin flip). Timesteps are laid out per frame, the
+        same way `training_step` does it, so the value is on the same scale as
+        `edm_loss` for every noise scheme. See docs/validation.md section 1.
 
         Args:
             data_batch (dict): raw data batch from the validation data loader.
             iteration (int): Current iteration number.
 
         Returns:
-            tuple: A tuple containing:
-                - dict: output batch with validation metrics
-                - Tensor: The computed validation loss
+            tuple: per-timestep losses for logging, and the mean over the grid.
         """
         self.eval()
 
-        # Obtain text embeddings online if needed
-        if self.config.text_encoder_config is not None and self.config.text_encoder_config.compute_online:
-            self.inplace_compute_text_embeddings_online(data_batch)
+        val_index = int(data_batch.pop("_val_index", 0))
+        seed = int(self.config.val_noise_seed) + val_index
 
-        # sample views placeholder
-        data_batch = preprocess_databatch(data_batch, (1, 1))
+        pinned = self.config.val_num_conditional_frames
+        with self._pinned_rng(seed):
+            if self.config.text_encoder_config is not None and self.config.text_encoder_config.compute_online:
+                self.inplace_compute_text_embeddings_online(data_batch)
+            data_batch = self.preprocess_views(data_batch)
+            with self._pinned_conditional_frames(pinned):
+                _, x0_B_C_T_H_W, condition = self.get_data_and_condition(data_batch)
+        net_kwargs = self.denoise_extra_kwargs(x0_B_C_T_H_W)
 
-        # Get the input data and condition (same as training)
-        _, x0_B_C_T_H_W, condition = self.get_data_and_condition(data_batch)
+        batch_size, _, num_frames = x0_B_C_T_H_W.shape[:3]
+        _, n_blocks = self.val_block_grid(num_frames)
 
-        # Sample noise and timesteps
-        epsilon_B_C_T_H_W = torch.randn(x0_B_C_T_H_W.size(), **self.flow_matching_kwargs)
-        batch_size = x0_B_C_T_H_W.size()[0]
-        t_B = self.rectified_flow.sample_train_time(batch_size).to(**self.flow_matching_kwargs)
-        t_B_1 = rearrange(t_B, "b -> b 1")
+        # Seeded noise: the same clip gets the same epsilon on every checkpoint.
+        generator = torch.Generator(device=x0_B_C_T_H_W.device).manual_seed(seed)
+        epsilon_B_C_T_H_W = torch.randn(
+            x0_B_C_T_H_W.shape,
+            generator=generator,
+            device=x0_B_C_T_H_W.device,
+            dtype=x0_B_C_T_H_W.dtype,
+        ).to(**self.flow_matching_kwargs)
 
-        # Handle model parallelism
-        x0_B_C_T_H_W, condition, epsilon_B_C_T_H_W, t_B_1 = self.broadcast_split_for_model_parallelsim(
-            x0_B_C_T_H_W, condition, epsilon_B_C_T_H_W, t_B_1
+        # Split for context parallelism ONCE. broadcast_split_for_model_parallelsim is
+        # not idempotent for plain tensors (only `condition` guards itself), so calling
+        # it inside the timestep loop would slice x0/epsilon again on every iteration.
+        t_flat_B_T = self.expand_val_time(
+            torch.full((batch_size, n_blocks), float(self.config.val_timesteps[0]), **self.flow_matching_kwargs),
+            num_frames,
+        )
+        x0_B_C_T_H_W, condition, epsilon_B_C_T_H_W, t_flat_B_T = self.broadcast_split_for_model_parallelsim(
+            x0_B_C_T_H_W, condition, epsilon_B_C_T_H_W, t_flat_B_T
         )
 
-        timesteps = self.rectified_flow.get_discrete_timestamp(t_B_1, self.flow_matching_kwargs)
-        sigmas = self.rectified_flow.get_sigmas(timesteps, self.flow_matching_kwargs)
+        output_batch: dict[str, torch.Tensor] = {}
+        losses = []
+        for t in self.config.val_timesteps:
+            loss_t = self.val_loss_at(
+                torch.full_like(t_flat_B_T, float(t)), x0_B_C_T_H_W, condition, epsilon_B_C_T_H_W, net_kwargs
+            )
+            output_batch[f"val/loss@t{float(t):.2f}"] = loss_t.detach()
+            losses.append(loss_t.detach())
 
-        # Get interpolated state and target velocity
-        xt_B_C_T_H_W, vt_B_C_T_H_W = self.rectified_flow.get_interpolation(epsilon_B_C_T_H_W, x0_B_C_T_H_W, sigmas)
+        loss = torch.stack(losses).mean()
+        output_batch["val/loss_mean"] = loss
 
-        # Forward pass through network
-        vt_pred_B_C_T_H_W = self.denoise(xt_B_C_T_H_W, timesteps, condition, noise=epsilon_B_C_T_H_W)
-
-        # Compute loss (same as training consistent_noise path)
-        time_weights_B = self.rectified_flow.train_time_weight(timesteps, self.flow_matching_kwargs)
-        per_instance_loss = torch.mean(
-            (vt_pred_B_C_T_H_W - vt_B_C_T_H_W) ** 2, dim=list(range(1, vt_pred_B_C_T_H_W.dim()))
-        )
-        loss = torch.mean(time_weights_B * per_instance_loss)
-
-        output_batch = {
-            "val_flow_loss": loss.detach(),
-        }
+        if self.config.val_staircase and n_blocks > 1:
+            # Per-block noise ramp: later blocks are noisier, imitating the state of an
+            # autoregressive rollout. Only comparable between causal checkpoints.
+            lo, hi = self.config.val_staircase_range
+            ramp_B_Nb = torch.linspace(float(lo), float(hi), n_blocks, **self.flow_matching_kwargs).expand(
+                batch_size, n_blocks
+            )
+            t_stair_B_T = self.expand_val_time(ramp_B_Nb.contiguous(), num_frames)
+            _, _, _, t_stair_B_T = self.broadcast_split_for_model_parallelsim(None, condition, None, t_stair_B_T)
+            output_batch["val/loss_staircase"] = self.val_loss_at(
+                t_stair_B_T, x0_B_C_T_H_W, condition, epsilon_B_C_T_H_W, net_kwargs
+            ).detach()
 
         return output_batch, loss
 

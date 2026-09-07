@@ -549,6 +549,7 @@ class BidirectionalCrossViewCosmosDiT(MinimalV1LVGDiT):
         padding_mask: torch.Tensor | None = None,
         data_type: DataType | None = DataType.VIDEO,
         view_indices_B_T: torch.Tensor | None = None,
+        n_views: int | None = None,
         **kwargs,
     ) -> torch.Tensor:
         del kwargs
@@ -575,7 +576,10 @@ class BidirectionalCrossViewCosmosDiT(MinimalV1LVGDiT):
                 [x_B_C_T_H_W, padding_mask.unsqueeze(1).repeat(1, 1, x_B_C_T_H_W.shape[2], 1, 1)], dim=1
             )
 
-        x_B_C_T_H_W, n_cameras, view_indices_B_V = self._prepare_multiview_input(x_B_C_T_H_W, view_indices_B_T, fps)
+        # x_B_C_T_H_W, n_cameras, view_indices_B_V = self._prepare_multiview_input(x_B_C_T_H_W, view_indices_B_T, fps)
+        x_B_C_T_H_W, n_cameras, view_indices_B_V = self._prepare_multiview_input(
+            x_B_C_T_H_W, view_indices_B_T, fps, n_views=n_views
+        )
         assert crossattn_emb.ndim == 3, f"crossattn_emb must be 3D, got {crossattn_emb.ndim}D"
         assert crossattn_emb.shape[0] == x_B_C_T_H_W.shape[0], (
             f"crossattn_emb batch size must match x batch size: {crossattn_emb.shape[0]} != {x_B_C_T_H_W.shape[0]}"

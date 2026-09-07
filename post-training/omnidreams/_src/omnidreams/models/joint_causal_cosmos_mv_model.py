@@ -248,6 +248,12 @@ class CausalJointCosmosMVModel(CausalJointCosmosModel):
         output_batch, loss = super().validation_step(data_batch, iteration)
         return output_batch, loss
 
+    def preprocess_views(self, data_batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        return preprocess_databatch(data_batch, self.config.train_sample_views_range)
+
+    def denoise_extra_kwargs(self, x0_B_C_T_H_W: torch.Tensor) -> dict:
+        return {"n_views": x0_B_C_T_H_W.shape[2] // self.state_t}
+
     def get_velocity_fn_from_batch(
         self,
         data_batch: Dict,

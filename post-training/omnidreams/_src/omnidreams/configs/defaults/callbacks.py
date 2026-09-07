@@ -19,7 +19,6 @@ from omnidreams._src.predict2.callbacks.device_monitor import DeviceMonitor
 from omnidreams._src.predict2.callbacks.grad_clip import GradClip
 from omnidreams._src.predict2.callbacks.heart_beat import HeartBeat
 from omnidreams._src.predict2.callbacks.iter_speed import IterSpeed
-from omnidreams._src.predict2.callbacks.validation_draw_sample import ValidationDrawSample
 from omnidreams._src.omnidreams.callbacks.model_param_stats import ModelParamStats
 from omnidreams._src.omnidreams.callbacks.val_loss_computation import ValLossComputation
 from omnidreams._src.omnidreams.callbacks.wandb_log_dmd import WandbCallback
@@ -110,52 +109,8 @@ CAM_BASIC_CALLBACKS = dict(
 )
 
 
-# Validation callbacks - video saving only (no metrics)
-VALIDATION_CALLBACKS = dict(
-    validation_draw_sample=L(ValidationDrawSample)(
-        num_batches=3,
-        guidance=5.0,
-        num_steps=20,
-        fps=0,  # Use fps from data batch or default 10
-        save_dir="val_videos",
-        compute_fvd=False,
-        compute_temporal_consistency=False,
-        compute_hpsv3=False,
-    ),
-    val_loss_computation=L(ValLossComputation)(
-        enabled=True,
-    ),
-)
-
-# Validation callbacks with all metrics enabled (FVD, Temporal Consistency, HPSv3)
-VALIDATION_WITH_METRICS_CALLBACKS = dict(
-    validation_draw_sample=L(ValidationDrawSample)(
-        num_batches=3,
-        guidance=5.0,
-        num_steps=20,
-        fps=0,  # Use fps from data batch or default 10
-        save_dir="val_videos",
-        compute_fvd=True,
-        compute_temporal_consistency=True,
-        compute_hpsv3=True,
-        fvd_feature_extractor="styleganv",
-        fvd_s3_credential_path="credentials/s3_sil_videogen.secret",
-        temporal_consistency_clip_model="openai/clip-vit-base-patch32",
-    ),
-    val_loss_computation=L(ValLossComputation)(
-        enabled=True,
-    ),
-)
-
-
 def register_callbacks():
     cs = ConfigStore.instance()
     cs.store(group="callbacks", package="trainer.callbacks", name="wandb_dmd", node=WANDB_CALLBACK)
     cs.store(group="callbacks", package="trainer.callbacks", name="camera_basic", node=CAM_BASIC_CALLBACKS)
     cs.store(group="callbacks", package="trainer.callbacks", name="validation", node=VALIDATION_CALLBACKS)
-    cs.store(
-        group="callbacks",
-        package="trainer.callbacks",
-        name="validation_with_metrics",
-        node=VALIDATION_WITH_METRICS_CALLBACKS,
-    )

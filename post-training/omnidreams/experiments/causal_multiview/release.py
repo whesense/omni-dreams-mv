@@ -11,7 +11,10 @@ register_checkpoints()
 
 from omnidreams._src.imaginaire.lazy_config import LazyDict
 from omnidreams._src.imaginaire.lazy_config import LazyCall as L
+from omnidreams._src.omnidreams.callbacks.control_branch_stats import ControlBranchStats
+from omnidreams._src.omnidreams.callbacks.cross_view_stats import CrossViewStats
 from omnidreams._src.omnidreams.callbacks.tensorboard_logger import TensorBoardLogger
+from omnidreams._src.omnidreams.callbacks.val_loss_computation import ValLossComputation
 
 # Cosmos-Predict2.5-2B base (pre-trained, rectified-flow T2V). Registered in
 # `cosmos_oss.checkpoints_predict2`; `download_checkpoint(uri)` resolves this s3
@@ -89,7 +92,7 @@ STAGE_1A_MV_VIEW_EMB: LazyDict = LazyDict(
                 shift=5,
                 use_dynamic_shift=False,
                 train_time_weight="uniform",
-                split_cp_in_model=True,
+                split_cp_in_model=False,
                 # 1:1 text-to-video (0 conditional frames) / image-to-video
                 # (1 first-frame conditional frame) mixture.
                 min_num_conditional_frames_per_view=0,
@@ -127,7 +130,8 @@ STAGE_1A_MV_VIEW_EMB: LazyDict = LazyDict(
             save_iter=1000,
             save_to_object_store=dict(enabled=False),
             load_from_object_store=dict(enabled=False),
-            load_path=S3_URI_COSMOS_PREDICT25_2B_BASE,
+            # load_path=S3_URI_COSMOS_PREDICT25_2B_BASE,
+            load_path=S3_URI_COSMOS_PREDICT25_2B_MV,
             load_training_state=False,
             # New view-embedding params are absent from the base checkpoint.
             strict_resume=False,
@@ -139,11 +143,12 @@ STAGE_1A_MV_VIEW_EMB: LazyDict = LazyDict(
                 grad_clip=dict(clip_norm=0.1),
                 iter_speed=dict(hit_thres=100),
                 tensorboard=L(TensorBoardLogger)(every_n=10),
+                val_loss_computation=L(ValLossComputation)(enabled=True, dump_jsonl=True),
             ),
             run_validation=True,
             run_validation_on_start=True,
-            validation_iter=100,
-            max_val_iter=50,
+            validation_iter=1000,
+            max_val_iter=8,
         ),
         upload_reproducible_setup=False,
     ),
@@ -198,7 +203,8 @@ STAGE_1B_MV_CROSSVIEW: LazyDict = LazyDict(
                 shift=5,
                 use_dynamic_shift=False,
                 train_time_weight="uniform",
-                split_cp_in_model=True,
+                # split_cp_in_model=True,
+                split_cp_in_model=False,
                 # 1:1 text-to-video / image-to-video mixture.
                 min_num_conditional_frames_per_view=0,
                 max_num_conditional_frames_per_view=1,
@@ -247,11 +253,13 @@ STAGE_1B_MV_CROSSVIEW: LazyDict = LazyDict(
                 grad_clip=dict(clip_norm=0.1),
                 iter_speed=dict(hit_thres=100),
                 tensorboard=L(TensorBoardLogger)(every_n=10),
+                val_loss_computation=L(ValLossComputation)(enabled=True, dump_jsonl=True),
+                cross_view_stats=L(CrossViewStats)(every_n=100, measure_activations=True, dump_jsonl=True),
             ),
             run_validation=True,
             run_validation_on_start=True,
-            validation_iter=100,
-            max_val_iter=50,
+            validation_iter=1000,
+            max_val_iter=8,
         ),
         upload_reproducible_setup=False,
     ),
@@ -307,7 +315,7 @@ def _stage_1c_hdmap(name: str, num_video_frames: str, state_t: int, load_path: s
                     shift=5,
                     use_dynamic_shift=False,
                     train_time_weight="uniform",
-                    split_cp_in_model=True,
+                    split_cp_in_model=False,
                     # HD-map (world-scenario) control via VAE-encoded bbox channels.
                     hdmap_process_method="vae_encoding",
                     hdmap_selection_mode="all",
@@ -361,11 +369,14 @@ def _stage_1c_hdmap(name: str, num_video_frames: str, state_t: int, load_path: s
                     grad_clip=dict(clip_norm=0.1),
                     iter_speed=dict(hit_thres=100),
                     tensorboard=L(TensorBoardLogger)(every_n=10),
+                    val_loss_computation=L(ValLossComputation)(enabled=True, dump_jsonl=True),
+                    cross_view_stats=L(CrossViewStats)(every_n=100, measure_activations=True, dump_jsonl=True),
+                    control_branch_stats=L(ControlBranchStats)(every_n=100, dump_jsonl=True),
                 ),
                 run_validation=True,
                 run_validation_on_start=True,
-                validation_iter=100,
-                max_val_iter=50,
+                validation_iter=1000,
+                max_val_iter=8,
             ),
             upload_reproducible_setup=False,
         ),
@@ -415,6 +426,10 @@ def _stage_2a_causal(name: str, hdmap: bool, load_path: str) -> LazyDict:
         split_cp_in_model=False,
         # Diffusion Forcing: independent per-frame diffusion times.
         noise_scheme="diffusion_forcing",
+        # Extra validation pass with a per-block noise ramp, which is what an
+        # autoregressive rollout actually sees. Only comparable between causal
+        # checkpoints, not against the bidirectional 1c teacher.
+        val_staircase=True,
         min_num_conditional_frames_per_view=0,
         max_num_conditional_frames_per_view=2,
         denoise_replace_gt_frames=True,
@@ -506,11 +521,14 @@ def _stage_2a_causal(name: str, hdmap: bool, load_path: str) -> LazyDict:
                 callbacks=dict(
                     grad_clip=dict(clip_norm=0.1),
                     iter_speed=dict(hit_thres=100),
+                    val_loss_computation=L(ValLossComputation)(enabled=True, dump_jsonl=True),
+                    # Idle unless the net has an HD-map control gate (phase B only).
+                    control_branch_stats=L(ControlBranchStats)(every_n=100, dump_jsonl=True),
                 ),
                 run_validation=True,
                 run_validation_on_start=True,
-                validation_iter=100,
-                max_val_iter=50,
+                validation_iter=1000,
+                max_val_iter=8,
             ),
             upload_reproducible_setup=False,
         ),
