@@ -327,13 +327,18 @@ MAX_VAL_ITER="trainer.max_val_iter=50"
 #                          scale. Do not sweep both: they are different levers
 #                          (input injection vs. output extrapolation) and varying
 #                          them together makes the row unreadable.
+#   VIZ_SHOW_PROMPT=true -> draw the scene's ai_caption in the caption bar. Off by
+#                          default: TEXT_DROPOUT=1.0 above means the caption never
+#                          reaches the forward pass. The prompt is still in the log line.
 VIZ_ENABLED="${VIZ_ENABLED:-true}"
 VIZ_N="${VIZ_N:-1}"
 VIZ_IDX="${VIZ_IDX:-1}"   # selected scene: val-set index 1 (from scenes.tsv)
 VIZ_SCENES="${VIZ_SCENES:-}"
 VIZ_SWEEP="${VIZ_SWEEP:-0 1 2 3}"
 VIZ_SWEEP_AXIS="${VIZ_SWEEP_AXIS:-static_scale}"
+VIZ_SHOW_PROMPT="${VIZ_SHOW_PROMPT:-false}"
 VIZ_ARGS=("trainer.callbacks.paired_hint_val_viz.enabled=${VIZ_ENABLED}")
+VIZ_ARGS+=("trainer.callbacks.paired_hint_val_viz.show_prompt=${VIZ_SHOW_PROMPT}")
 if [[ -n "${VIZ_IDX}" ]]; then
   VIZ_ARGS+=("trainer.callbacks.paired_hint_val_viz.scene_indices=[$(echo "${VIZ_IDX}" | tr ' ' ',')]")
 else

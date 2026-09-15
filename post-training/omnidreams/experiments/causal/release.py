@@ -40,6 +40,7 @@ from omnidreams._src.imaginaire.lazy_config import LazyDict
 #       # <uuid>.* dir instead of the run's val set (indices/N apply to it)
 #   trainer.callbacks.paired_hint_val_viz.sweep_values=[0,1,2,3]  # strength sweep
 #   trainer.callbacks.paired_hint_val_viz.sweep_axis=guidance     # sweep CFG instead
+#   trainer.callbacks.paired_hint_val_viz.show_prompt=true        # put the caption back
 _PAIRED_HINT_VAL_VIZ = dict(
     _target_="omnidreams._src.omnidreams.callbacks.paired_hint_val_viz.PairedHintValViz",
     enabled=True,
@@ -61,6 +62,11 @@ _PAIRED_HINT_VAL_VIZ = dict(
     sweep_axis="static_scale",
     sweep_values=[0.0, 1.0, 2.0, 3.0],
     scenes_data_root=None,
+    # False: these experiments train at text.dropout_rate=1.0, so a caption drawn on the
+    # strip is a prompt that never reached the forward pass. The scene id already
+    # identifies the clip, and the prompt stays in the log line and in scenes.tsv.
+    # Matches infer_i2v.py's --show_prompt, which is off by default for the same reason.
+    show_prompt=False,
 )
 
 # Seeds a zero-init hint branch from x_embedder once the checkpoint is loaded, so the

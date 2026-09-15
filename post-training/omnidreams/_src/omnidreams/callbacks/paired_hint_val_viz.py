@@ -89,6 +89,41 @@ def _preserved_rng():
 
 
 @contextlib.contextmanager
+def _pinned_hint_dropout(model: ImaginaireModel):
+    """Pin the hint embedders' dropout to 0.0 so the sweep's only variable is the scale.
+
+    As of today this is belt-and-braces: generation goes through
+    ``get_velocity_fn_from_batch`` -> ``get_condition_uncondition``, which already
+    overrides the *conditional* branch to ``conditional_dropout_rate(embedder)`` —
+    0.0 for any rate below 1.0 — so the hint is never randomly dropped from the panel
+    that is actually rendered. (The uncond branch keeps its 1.0 override; that is the
+    CFG delta and is meant to be there.)
+
+    It is pinned here anyway because that invariant lives in another module and fails
+    silently in the one direction that matters: raise ``control_input_static_recon``'s
+    dropout_rate to 1.0 and ``conditional_dropout_rate`` starts returning 1.0, which
+    zeroes the hint in *every* panel. The row would then look exactly like a branch
+    that learned nothing — indistinguishable, on the video, from a genuinely failed
+    experiment. One local pin is cheaper than that ambiguity.
+
+    Text is deliberately left alone: its 1.0 is the trained regime, not an accident.
+    """
+    embedders = getattr(getattr(model, "conditioner", None), "embedders", None)
+    if embedders is None:
+        yield
+        return
+    pinned = {key: embedders[key] for key in (HDMAP_KEY, STATIC_KEY) if key in embedders}
+    previous = {key: emb.dropout_rate for key, emb in pinned.items()}
+    for emb in pinned.values():
+        emb.dropout_rate = 0.0
+    try:
+        yield
+    finally:
+        for key, emb in pinned.items():
+            emb.dropout_rate = previous[key]
+
+
+@contextlib.contextmanager
 def _cp_disabled_for_unsplit_generation(model: ImaginaireModel):
     """Run generation with context parallelism off when the net expects pre-split input.
 
@@ -170,6 +205,7 @@ class PairedHintValViz(Callback):
         sweep_values: list[float] | None = None,
         scenes_data_root: str | None = None,
         scene_indices: list[int] | None = None,
+        show_prompt: bool = False,
         save_dir: str = "PairedHintValViz",
     ):
         self.enabled = enabled
@@ -196,6 +232,12 @@ class PairedHintValViz(Callback):
         # it is the reference the rest of the row is read against.
         self.sweep_values = [float(v) for v in (sweep_values if sweep_values else [0.0, 1.0, 2.0, 3.0])]
         self.scenes_data_root = scenes_data_root
+        # Off by default, matching infer_i2v.py's --show_prompt: the caption is long and
+        # clutters the strip, and under a text-free recipe (text.dropout_rate=1.0) it is
+        # worse than clutter — it puts a prompt on screen that never entered the forward
+        # pass. The scene id in the caption bar is what identifies the clip; the prompt
+        # itself stays in the log line and in run_infer_e5.py's scenes.tsv.
+        self.show_prompt = show_prompt
         self.save_dir = save_dir
 
         self._validation_round = -1
@@ -332,10 +374,11 @@ class PairedHintValViz(Callback):
         # settings held fixed across the row, so `cfg=` would be a lie when it is the
         # thing being swept.
         pinned = "" if self.sweep_axis == "guidance" else f"cfg={self.guidance} "
+        prompt_part = f"  |  {cap}" if self.show_prompt else ""
         caption = (
             f"iter {iteration} · scene {scene} · {pinned}"
             f"steps={self.num_steps} cond-frames={self.num_conditional_frames} "
-            f"· {self.sweep_axis} sweep={sweep}  |  {cap}"
+            f"· {self.sweep_axis} sweep={sweep}{prompt_part}"
         ).strip()
         log.info(f"PairedHintValViz: iter {iteration} sample {sample_idx} scene={scene} prompt={cap[:100]!r}")
         scene_slug = _slug(scene)
@@ -345,19 +388,20 @@ class PairedHintValViz(Callback):
         # batch is re-cloned per panel because get_data_and_condition VAE-encodes the
         # hints in place and generation mutates what it is handed.
         panels, labels, gt = [], [], None
-        for value in self.sweep_values:
-            batch = {k: (v.clone() if torch.is_tensor(v) else v) for k, v in prepared.items()}
-            if self.sweep_axis == "guidance":
-                video, gt = self._generate(model, batch, guidance=value)
-                labels.append(f"generated (cfg {value:g})")
-            else:
-                with hint_scale(model, value, STATIC_KEY):
-                    video, gt = self._generate(model, batch)
-                # x0 is exactly the trained static-free mode: the hint PatchEmbed is
-                # bias-free, so a zeroed contribution is indistinguishable from the
-                # zeroed latent the model saw under its static dropout.
-                labels.append(f"generated (static x{value:g})")
-            panels.append(video)
+        with _pinned_hint_dropout(model):
+            for value in self.sweep_values:
+                batch = {k: (v.clone() if torch.is_tensor(v) else v) for k, v in prepared.items()}
+                if self.sweep_axis == "guidance":
+                    video, gt = self._generate(model, batch, guidance=value)
+                    labels.append(f"generated (cfg {value:g})")
+                else:
+                    with hint_scale(model, value, STATIC_KEY):
+                        video, gt = self._generate(model, batch)
+                    # x0 is exactly the trained static-free mode: the hint PatchEmbed is
+                    # bias-free, so a zeroed contribution is indistinguishable from the
+                    # zeroed latent the model saw under its static dropout.
+                    labels.append(f"generated (static x{value:g})")
+                panels.append(video)
 
         self._save(
             [gt, hdmap_viz, static_viz, *panels],
