@@ -72,9 +72,11 @@ HYDRA_EXPERIMENT="${HYDRA_EXPERIMENT:-teacher_cosmos2_2B_single_view_t24_hdmap_s
 # — name is train_e5.sh's JOB_NAME override on the cluster, NOT the experiment's
 # own default job.name, so this must track that script whenever it changes.
 # Getting it wrong is silent: inference just reads an older run's checkpoints.
-# Set JOB_NAME=<name> to point at a previous run
-# (fixed_argo_front_10fps_static_recon_teacher, argo_front_10fps_static_recon_teacher).
-JOB_NAME="${JOB_NAME:-argo_front_10fps_static_recon_teacher_v2}"
+# Set JOB_NAME=<name> to point at a previous run (see experiments/LOG.md):
+#   argo_front_10fps_static_recon_teacher, fixed_argo_front_10fps_static_recon_teacher
+#   argo_front_10fps_static_recon_teacher_v2    <- exp1 (hdmap data desynced)
+#   argo_front_10fps_static_recon_teacher_exp2  <- exp2 (fixed hdmap, init from exp1)
+JOB_NAME="${JOB_NAME:-argo_front_10fps_static_recon_teacher_exp2}"
 JOB_DIR="${OMNI_CACHE_DIR}/imaginaire4-output/cosmos_v2_causal_av/omnidreams/${JOB_NAME}"
 # Sibling "val" of train_e5.sh's static-recon AV2 DATA_ROOT_PATH. Must contain
 # the same DATA_ROOT/static_recon/<camera>/<uuid>.mp4 tree as train — the

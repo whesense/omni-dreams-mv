@@ -222,11 +222,27 @@ VAL_HOLDOUT_FRAC="dataloader_val.val_holdout_frac=1.0"
 TRAIN_HOLDOUT_FRAC="dataloader_train.val_holdout_frac=0.0"
 # The checkpoint path is built from job.name, NOT from the Hydra experiment name, so
 # every run that changes what it is training needs its own name or it resumes into (and
-# mixes checkpoints with) the previous one. `_v2` = the iteration that adds the hint
-# param group, the x_embedder warm start and static dropout 0.1; its predecessors were
-# argo_front_10fps_static_recon_teacher and fixed_argo_front_10fps_static_recon_teacher.
+# mixes checkpoints with) the previous one. See experiments/LOG.md for what each run was:
+# `_v2` = exp1 (hint param group, x_embedder warm start, static dropout 0.1, from L1b);
+# `_exp2` = exp1's recipe on the fixed hdmap data, initialised from exp1's weights.
 # infer_e5.sh's JOB_DIR must track this, or inference silently reads the old run.
-JOB_NAME="job.name=argo_front_10fps_static_recon_teacher_v2"
+JOB_NAME="job.name=argo_front_10fps_static_recon_teacher_exp2"
+# EXPERIMENT=5 init: model weights (only) from the latest checkpoint of INIT_JOB_NAME.
+# Optimizer, scheduler and iteration start fresh — release.py sets load_training_state=False.
+# A relaunch of JOB_NAME still resumes its own checkpoints: the DCP checkpointer prefers
+# JOB_NAME's latest_checkpoint.txt over load_path (dcp.py keys_to_resume_during_load).
+INIT_JOB_NAME="${INIT_JOB_NAME:-argo_front_10fps_static_recon_teacher_v2}"
+INIT_CKPT_ROOT="${OMNI_CACHE_DIR}/imaginaire4-output/cosmos_v2_causal_av/omnidreams/${INIT_JOB_NAME}/checkpoints"
+INIT_ITER="$({ tr -d '[:space:]' < "${INIT_CKPT_ROOT}/latest_checkpoint.txt"; } 2>/dev/null)"
+if [[ "${EXPERIMENT}" == "5" && ( -z "${INIT_ITER}" || ! -d "${INIT_CKPT_ROOT}/${INIT_ITER}/model" ) ]]; then
+  echo "ERROR: no usable init checkpoint under ${INIT_CKPT_ROOT} (latest_checkpoint.txt='${INIT_ITER}')" >&2
+  exit 2
+fi
+# No trailing /model: the DCP checkpointer appends the key itself.
+INIT_LOAD_PATH="checkpoint.load_path=${INIT_CKPT_ROOT}/${INIT_ITER}"
+# exp2: half of exp1's 20 (release.py default). The branch is already trained, so it no
+# longer needs the fast climb out of zero.
+HINT_LR_MULT="optimizer.hint_lr_multiplier=${HINT_LR_MULT_VALUE:-10}"
 # EXPERIMENT=4 is the causal student-init lineage, a different ancestry from the E5
 # teacher above, so it needs its own name rather than sharing JOB_NAME. Same versioning
 # rule applies to it: `_v2` because it now trains under the same recipe change as E5
@@ -417,6 +433,7 @@ case "${EXPERIMENT}" in
       --config=omnidreams/_src/omnidreams/configs/causal_cosmos2/config.py \
       -- experiment=teacher_cosmos2_2B_single_view_t24_hdmap_static_recon_vae \
       "${JOB_NAME}" \
+      "${INIT_LOAD_PATH}" "${HINT_LR_MULT}" \
       model.config.fsdp_shard_size=8 \
       model_parallel.context_parallel_size=8 \
       "${DROPOUT_RATE}" "${TEXT_DROPOUT_RATE}" \
