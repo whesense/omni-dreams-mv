@@ -287,16 +287,20 @@ def _scene_and_prompt(target_batch: dict) -> tuple[str, str]:
 
 def _compare_scene_caption(target_batch: dict, idx: int, args) -> str:
     scene, cap = _scene_and_prompt(target_batch)
-    sweep = ""
+    scale_part = ""
     if args.static_hint_scales:
-        sweep = " static-scale sweep=" + ",".join(f"{s:g}" for s in args.static_hint_scales)
+        scales = list(args.static_hint_scales)
+        # Default with/without (0, 1) needs no extra tag; real sweeps keep the list.
+        if scales != [0.0, 1.0]:
+            scale_part = " scales=" + ",".join(f"{s:g}" for s in scales)
     # The ai_caption prompt text is deliberately dropped from the caption bar (it's
     # long and clutters the strip); scene id + render params are kept. Pass
     # --show_prompt to put it back.
     prompt_part = f"  |  {cap}" if getattr(args, "show_prompt", False) else ""
     return (
         f"sample {idx:03d} · scene {scene} · cfg={args.guidance} "
-        f"steps={args.num_steps} cond-frames={args.num_conditional_frames}{sweep}{prompt_part}"
+        f"steps={args.num_steps} cond-frames={args.num_conditional_frames}"
+        f"{scale_part}{prompt_part}"
     ).strip()
 
 
@@ -343,19 +347,20 @@ def _compare_one_sample(i2v_cli, idx: int, target_batch: dict, args, rank0: bool
     generated: list[tuple[str, torch.Tensor]] = []
 
     if scales is None:
-        log.info(f"[compare_static_recon] sample {idx}: generating WITH static_recon")
-        generated.append(
-            ("generated (HD-map + static-recon)", i2v_cli.generate_from_batch(_fresh_batch(), **gen_kwargs))
-        )
+        # Order matches the usual visual left→right read: without, then with.
         # "Without": zero the static-recon *latent* after VAE-encoding (== the model's
         # trained dropout; the hint PatchEmbed is bias-free so a zero latent means no
         # signal). NOT a VAE-encoded black frame, which is a nonzero OOD input.
         log.info(f"[compare_static_recon] sample {idx}: generating WITHOUT static_recon")
         generated.append(
             (
-                "generated (HD-map only)",
+                "without static hint",
                 i2v_cli.generate_from_batch(_fresh_batch(), zero_static_recon_latent=True, **gen_kwargs),
             )
+        )
+        log.info(f"[compare_static_recon] sample {idx}: generating WITH static_recon")
+        generated.append(
+            ("with static hint", i2v_cli.generate_from_batch(_fresh_batch(), **gen_kwargs))
         )
     else:
         # Same seed / guidance / steps for every panel — the only thing that varies is
@@ -365,7 +370,15 @@ def _compare_one_sample(i2v_cli, idx: int, target_batch: dict, args, rank0: bool
             log.info(f"[compare_static_recon] sample {idx}: generating at static-hint scale {scale:g}")
             with hint_scale(i2v_cli.model, scale):
                 video = i2v_cli.generate_from_batch(_fresh_batch(), **gen_kwargs)
-            generated.append((f"generated (static x{scale:g})", video))
+            # 0/1 are the usual with/without ablation; other values keep the
+            # ControlNet-style "xN" label so a real strength sweep stays readable.
+            if scale == 0:
+                label = "without static hint"
+            elif scale == 1:
+                label = "with static hint"
+            else:
+                label = f"static x{scale:g}"
+            generated.append((label, video))
 
     if not rank0:
         return
@@ -375,6 +388,8 @@ def _compare_one_sample(i2v_cli, idx: int, target_batch: dict, args, rank0: bool
     if torch.is_tensor(gt_video):
         panels.append(_pixel_to_pm1(gt_video))
         labels.append("GT")
+    # Strip: GT | HD-map | static-recon | without static hint | with static hint —
+    # same layout as the in-training PairedHintValViz strip.
     if torch.is_tensor(target_batch.get("control_input_hdmap_bbox")):
         panels.append(_pixel_to_pm1(target_batch["control_input_hdmap_bbox"]))
         labels.append("HD-map")

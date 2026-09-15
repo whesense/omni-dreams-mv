@@ -327,18 +327,17 @@ RUN_VALIDATION="trainer.run_validation=true"
 RUN_VALIDATION_ON_START="trainer.run_validation_on_start=true"
 VALIDATION_ITER="trainer.validation_iter=${VALIDATION_ITER_VALUE}"
 MAX_VAL_ITER="trainer.max_val_iter=50"
-# EXPERIMENT=4/5: labeled GT|hdmap|static-recon|generated strip once per validation
-# round (PairedHintValViz callback, wired in release.py), with the generated panel
-# repeated once per static-hint strength so "is there an effect at all" is readable
-# at a glance instead of inferred from a with/without pair.
+# EXPERIMENT=4/5: labeled GT | HD-map | static-recon | without static hint | with static
+# hint strip once per validation round (PairedHintValViz callback, wired in release.py).
+# Same layout as infer_e5_scale.sh.
 #   VIZ_IDX="0 5"  -> draw exactly those entries of the sorted-uuid val set
 #                     (numbers from run_infer_e5.py's scenes.tsv `idx` column)
 #   VIZ_N=2        -> else: first N of the val set
 #   VIZ_SCENES=/abs/dir -> optional curated {video,hdmap,static_recon,caption}/
 #                          <cam>/<uuid>.* dir (symlinks fine); idx/N apply to it
 #   VIZ_ENABLED=false -> turn it off
-#   VIZ_SWEEP="0 1 2 3" -> strengths to render; keep 0 and 1, they are the reference
-#                          points the rest of the row is read against
+#   VIZ_SWEEP="0 1 2 3" -> strengths to render (default "0 1" = without / with); keep
+#                          0 and 1, they are the reference points of the row
 #   VIZ_SWEEP_AXIS=guidance -> sweep the CFG scale instead of the input-side hint
 #                          scale. Do not sweep both: they are different levers
 #                          (input injection vs. output extrapolation) and varying
@@ -350,7 +349,7 @@ VIZ_ENABLED="${VIZ_ENABLED:-true}"
 VIZ_N="${VIZ_N:-1}"
 VIZ_IDX="${VIZ_IDX:-1}"   # selected scene: val-set index 1 (from scenes.tsv)
 VIZ_SCENES="${VIZ_SCENES:-}"
-VIZ_SWEEP="${VIZ_SWEEP:-0 1 2 3}"
+VIZ_SWEEP="${VIZ_SWEEP:-0 1}"
 VIZ_SWEEP_AXIS="${VIZ_SWEEP_AXIS:-static_scale}"
 VIZ_SHOW_PROMPT="${VIZ_SHOW_PROMPT:-false}"
 VIZ_ARGS=("trainer.callbacks.paired_hint_val_viz.enabled=${VIZ_ENABLED}")

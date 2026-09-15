@@ -8,24 +8,16 @@ Once per selected validation round it renders the first ``num_samples`` clips of
 a curated scene set (``scenes_data_root``, defaulting to the run's val data
 root), running the *live* model's own generation once per value of
 ``sweep_values`` and stacking
-GT | HD-map | static-recon | generated x0 | x1 | x2 | x3 into one captioned strip
-(see ``panel_labels.label_and_stack_panels``), written to
-``{job.path_local}/PairedHintValViz/`` (and Weights & Biases when online).
+GT | HD-map | static-recon | without static hint | with static hint into one captioned
+strip (see ``panel_labels.label_and_stack_panels``), written to
+``{job.path_local}/PairedHintValViz/`` (and Weights & Biases when online). Same layout
+as ``run_jobs/infer_e5_scale.sh`` against a finished checkpoint.
 
-The sweep, not a with/without pair, is the point: "is there an effect at all" is
-hard to read from two panels and easy to read from a row. How to read it (same as
-``run_jobs/infer_e5_scale.sh``, which does this against a finished checkpoint):
-
-  * background follows static-recon as the scale rises -> the branch learned usable
-    features and is simply too quiet.
-  * artefacts grow but the background stays the model's own -> the branch's
-    representation is weak; turning it up won't fix that.
-  * nothing changes across the row -> the branch is dead.
-
-``x0`` is exactly the old "without static-recon" panel: the hint ``PatchEmbed`` is
-bias-free, so a zeroed contribution is indistinguishable from the zeroed latent the
-model saw under its static dropout. That is why the sweep replaces the pair rather
-than adding to it.
+The default sweep is ``[0, 1]``: scale 0 is exactly "without static-recon" (the hint
+``PatchEmbed`` is bias-free, so a zeroed contribution is indistinguishable from the
+zeroed latent the model saw under its static dropout), scale 1 is the trained model.
+Pass more values (e.g. ``[0, 1, 2, 3]``) for a strength sweep; those panels are
+labelled ``static xN``.
 
 Design notes:
   * Runs in ``on_validation_end`` (once per round), NOT per val step: the
@@ -228,9 +220,9 @@ class PairedHintValViz(Callback):
         if sweep_axis not in ("static_scale", "guidance"):
             raise ValueError(f"sweep_axis must be 'static_scale' or 'guidance', got {sweep_axis!r}")
         self.sweep_axis = sweep_axis
-        # x0 reproduces the old "without static" panel exactly, so keep it in the list:
-        # it is the reference the rest of the row is read against.
-        self.sweep_values = [float(v) for v in (sweep_values if sweep_values else [0.0, 1.0, 2.0, 3.0])]
+        # 0 = without static hint, 1 = with. Keep both in any longer sweep: they are the
+        # reference the rest of the row is read against.
+        self.sweep_values = [float(v) for v in (sweep_values if sweep_values else [0.0, 1.0])]
         self.scenes_data_root = scenes_data_root
         # Off by default, matching infer_i2v.py's --show_prompt: the caption is long and
         # clutters the strip, and under a text-free recipe (text.dropout_rate=1.0) it is
@@ -369,16 +361,19 @@ class PairedHintValViz(Callback):
         cap = raw.get("ai_caption", [[""]])
         cap = cap[0] if cap else ""
         cap = cap[0] if isinstance(cap, (list, tuple)) and cap else str(cap)
-        sweep = " ".join(f"{v:g}" for v in self.sweep_values)
         # The swept quantity lives in the per-panel labels; the caption carries only the
         # settings held fixed across the row, so `cfg=` would be a lie when it is the
-        # thing being swept.
+        # thing being swept. The default without/with static pair needs no sweep tag.
         pinned = "" if self.sweep_axis == "guidance" else f"cfg={self.guidance} "
+        sweep_part = ""
+        if self.sweep_axis == "guidance" or self.sweep_values != [0.0, 1.0]:
+            sweep = ",".join(f"{v:g}" for v in self.sweep_values)
+            sweep_part = f" · {self.sweep_axis} sweep={sweep}"
         prompt_part = f"  |  {cap}" if self.show_prompt else ""
         caption = (
             f"iter {iteration} · scene {scene} · {pinned}"
-            f"steps={self.num_steps} cond-frames={self.num_conditional_frames} "
-            f"· {self.sweep_axis} sweep={sweep}{prompt_part}"
+            f"steps={self.num_steps} cond-frames={self.num_conditional_frames}"
+            f"{sweep_part}{prompt_part}"
         ).strip()
         log.info(f"PairedHintValViz: iter {iteration} sample {sample_idx} scene={scene} prompt={cap[:100]!r}")
         scene_slug = _slug(scene)
@@ -400,7 +395,13 @@ class PairedHintValViz(Callback):
                     # x0 is exactly the trained static-free mode: the hint PatchEmbed is
                     # bias-free, so a zeroed contribution is indistinguishable from the
                     # zeroed latent the model saw under its static dropout.
-                    labels.append(f"generated (static x{value:g})")
+                    # Same labels as infer_i2v.py's compare strip.
+                    if value == 0:
+                        labels.append("without static hint")
+                    elif value == 1:
+                        labels.append("with static hint")
+                    else:
+                        labels.append(f"static x{value:g}")
                 panels.append(video)
 
         self._save(

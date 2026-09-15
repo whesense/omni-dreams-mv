@@ -145,8 +145,8 @@ echo "[$(hostname)] data_root=${DATA_ROOT}"
 echo "[$(hostname)] save_root=${SAVE_ROOT}"
 
 # Defaults to scanning the first 20 val scenes (sample_index 0..19), each rendered twice
-# (with/without control_input_static_recon, same seed) and saved as one gt+with+without
-# stacked video per sample, instead of the normal single-sample infer_sample_* output.
+# (without/with control_input_static_recon, same seed) and saved as one stacked video per
+# sample, instead of the normal single-sample infer_sample_* output.
 # Set COMPARE_STATIC_RECON=0 to go back to the plain single-sample render; override
 # SAMPLE_INDEX/NUM_COMPARE_SAMPLES to scan a different range. These must land before the
 # `--` below — infer_i2v.py's own argparse, not Hydra.
@@ -157,7 +157,7 @@ NUM_COMPARE_SAMPLES="${NUM_COMPARE_SAMPLES:-20}"
 SAMPLE_INDICES="${SAMPLE_INDICES:-}"
 COMPARE_STATIC_RECON="${COMPARE_STATIC_RECON:-1}"
 # Per-panel width in the labeled 5-column strip (GT | HD-map | static-recon |
-# gen w/ static | gen hdmap-only). 512 keeps the row well under the H.264 max
+# without static hint | with static hint). 512 keeps the row well under the H.264 max
 # frame width; raise for more detail if your ffmpeg build allows wider frames.
 PANEL_WIDTH="${PANEL_WIDTH:-512}"
 COMPARE_ARGS=(--panel_width "${PANEL_WIDTH}")

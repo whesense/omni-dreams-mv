@@ -56,11 +56,11 @@ _PAIRED_HINT_VAL_VIZ = dict(
     guidance=2.0,
     shift=5.0,
     fps=10,
-    # 3 source panels + one per sweep value. At 4 values that is 7 columns; 384 keeps the
-    # row near 2.7k px, under the H.264 max frame width.
-    panel_width=384,
+    # GT | HD-map | static-recon | without static hint | with static hint: 5 x 512 = 2560 px,
+    # under the H.264 max frame width. Drop it to 384 for a longer sweep.
+    panel_width=512,
     sweep_axis="static_scale",
-    sweep_values=[0.0, 1.0, 2.0, 3.0],
+    sweep_values=[0.0, 1.0],
     scenes_data_root=None,
     # False: these experiments train at text.dropout_rate=1.0, so a caption drawn on the
     # strip is a prompt that never reached the forward pass. The scene id already
