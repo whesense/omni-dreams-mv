@@ -26,6 +26,9 @@ from omnidreams._src.predict2_multiview.networks.multiview_cross_dit import (
 from omnidreams._src.omnidreams.networks.causal_crossview_cosmos import (
     CrossViewAttentionWithCPV2,
 )
+from omnidreams._src.omnidreams.networks.temporal_crossview_attention import (
+    TemporalCrossViewAttentionTE,
+)
 
 
 class BidirectionalCrossViewCosmosBlock(Block):
@@ -45,6 +48,9 @@ class BidirectionalCrossViewCosmosBlock(Block):
         enable_cross_view_attn: bool = False,
         cross_view_attn_map: dict[int, list[int]] | None = None,
         v_split_mode: bool = False,
+        cross_view_past: int = 0,
+        cross_view_future: int = 0,
+        cross_view_dual: bool = False,
     ) -> None:
         super().__init__(
             x_dim=x_dim,
@@ -63,40 +69,82 @@ class BidirectionalCrossViewCosmosBlock(Block):
         self.cp_size: int | None = None
         self.cross_view_attn: Attention | None = None
         self.layer_norm_cross_view_attn: nn.LayerNorm | None = None
+        # cross-view attends to the neighbour views over a window of frames, not only the current one
+        window = bool(cross_view_past or cross_view_future)
+        # dual: keep the per-frame branch (1b weights) and add a second, temporal one next to it
+        self.cross_view_dual: bool = enable_cross_view_attn and window and cross_view_dual
+        self.temporal_cross_view: bool = enable_cross_view_attn and window and not cross_view_dual
+        self.cross_view_temporal_attn: Attention | None = None
+        self.layer_norm_cross_view_temporal_attn: nn.LayerNorm | None = None
 
         if enable_cross_view_attn:
             assert cross_view_attn_map is not None
-            if v_split_mode:
-                cross_view_attn_cls = CrossViewAttentionWithCPV2
+            if self.temporal_cross_view:
+                assert not v_split_mode, "temporal cross-view assumes CP splits T (v_split_mode=False)"
+                self.cross_view_attn = TemporalCrossViewAttentionTE(
+                    x_dim,
+                    x_dim,
+                    num_heads,
+                    x_dim // num_heads,
+                    qkv_format="bshd",
+                    use_wan_fp32_strategy=use_wan_fp32_strategy,
+                    cross_view_attn_map=cross_view_attn_map,
+                    past=cross_view_past,
+                    future=cross_view_future,
+                )
             else:
-                cross_view_attn_cls = CrossViewAttention
-
-            self.cross_view_attn = cross_view_attn_cls(
-                x_dim,
-                x_dim,
-                num_heads,
-                x_dim // num_heads,
-                qkv_format="bshd",
-                use_wan_fp32_strategy=use_wan_fp32_strategy,
-                cross_view_attn_map=cross_view_attn_map,
-                backend=backend,
-            )
+                cross_view_attn_cls = CrossViewAttentionWithCPV2 if v_split_mode else CrossViewAttention
+                self.cross_view_attn = cross_view_attn_cls(
+                    x_dim,
+                    x_dim,
+                    num_heads,
+                    x_dim // num_heads,
+                    qkv_format="bshd",
+                    use_wan_fp32_strategy=use_wan_fp32_strategy,
+                    cross_view_attn_map=cross_view_attn_map,
+                    backend=backend,
+                )
 
             self.layer_norm_cross_view_attn = nn.LayerNorm(x_dim, elementwise_affine=True, eps=1e-6)
+
+            if self.cross_view_dual:
+                assert not v_split_mode, "temporal cross-view assumes CP splits T (v_split_mode=False)"
+                self.cross_view_temporal_attn = TemporalCrossViewAttentionTE(
+                    x_dim,
+                    x_dim,
+                    num_heads,
+                    x_dim // num_heads,
+                    qkv_format="bshd",
+                    use_wan_fp32_strategy=use_wan_fp32_strategy,
+                    cross_view_attn_map=cross_view_attn_map,
+                    past=cross_view_past,
+                    future=cross_view_future,
+                )
+                self.layer_norm_cross_view_temporal_attn = nn.LayerNorm(x_dim, elementwise_affine=True, eps=1e-6)
 
     def init_weights(self) -> None:
         super().init_weights()
         if self.enable_cross_view_attn:
-            self.layer_norm_cross_view_attn.reset_parameters()
-            self.cross_view_attn.init_weights()
-            torch.nn.init.zeros_(self.cross_view_attn.output_proj.weight)
-            if self.cross_view_attn.output_proj.bias is not None:
-                torch.nn.init.zeros_(self.cross_view_attn.output_proj.bias)
+            branches = [(self.layer_norm_cross_view_attn, self.cross_view_attn)]
+            if self.cross_view_dual:
+                branches.append((self.layer_norm_cross_view_temporal_attn, self.cross_view_temporal_attn))
+            for layer_norm, attn in branches:
+                layer_norm.reset_parameters()
+                attn.init_weights()
+                # zero output projection: the branch is a no-op until it is trained
+                torch.nn.init.zeros_(attn.output_proj.weight)
+                if attn.output_proj.bias is not None:
+                    torch.nn.init.zeros_(attn.output_proj.bias)
 
     def set_context_parallel_group(self, process_group, ranks, stream, cp_comm_type: str = "p2p") -> None:
         self.cp_size = None if ranks is None else len(ranks)
-        if self.enable_cross_view_attn and self.v_split_mode:
+        if self.enable_cross_view_attn and (self.v_split_mode or self.temporal_cross_view):
+            # temporal cross-view needs the group to all-gather K/V along T, so its window crosses ranks
             self.cross_view_attn.set_context_parallel_group(process_group, ranks, stream, cp_comm_type=cp_comm_type)
+        if self.cross_view_dual:
+            self.cross_view_temporal_attn.set_context_parallel_group(
+                process_group, ranks, stream, cp_comm_type=cp_comm_type
+            )
         # v_split_mode = True do not requires context parallel!
         if self.v_split_mode is False:
             self.self_attn.set_context_parallel_group(process_group, ranks, stream, cp_comm_type=cp_comm_type)
@@ -210,6 +258,12 @@ class BidirectionalCrossViewCosmosBlock(Block):
                 cv_out = self.cross_view_attn(normed_x_cv, view_indices_B_V, sv_video_size)
 
             x_B_V_L_D = x_B_V_L_D + cv_out
+
+            if self.cross_view_dual:
+                # second, temporal branch next to the per-frame one; reads the same residual stream
+                normed_x_cv_t = self.layer_norm_cross_view_temporal_attn(x_B_V_L_D)
+                x_B_V_L_D = x_B_V_L_D + self.cross_view_temporal_attn(normed_x_cv_t, view_indices_B_V, sv_video_size)
+
             x_BV_L_D = rearrange(x_B_V_L_D, "b v l d -> (b v) l d")
 
         normed_x = self.layer_norm_cross_attn(x_BV_L_D) * (1 + scale_cross) + shift_cross
@@ -245,6 +299,9 @@ class BidirectionalCrossViewCosmosDiT(MinimalV1LVGDiT):
         cross_view_attn_map_str: dict | None = None,
         camera_to_view_id: dict | None = None,
         v_split_mode: bool = False,
+        cross_view_past: int = 0,
+        cross_view_future: int = 0,
+        cross_view_dual: bool = False,
         backend: str = "transformer_engine",
         **kwargs,
     ) -> None:
@@ -257,6 +314,11 @@ class BidirectionalCrossViewCosmosDiT(MinimalV1LVGDiT):
         self.adaln_view_embedding: bool = adaln_view_embedding
         self.enable_cross_view_attn: bool = enable_cross_view_attn
         self.v_split_mode: bool = v_split_mode
+        # frames of the neighbour views the cross-view attention may reach, 0/0 = current frame only
+        self.cross_view_past: int = cross_view_past
+        self.cross_view_future: int = cross_view_future
+        # True: per-frame cross-view (as in 1b) and the temporal one run side by side in every block
+        self.cross_view_dual: bool = cross_view_dual
         if "atten_backend" not in kwargs:
             kwargs["atten_backend"] = backend
         self.backend: str = kwargs["atten_backend"]
@@ -304,6 +366,9 @@ class BidirectionalCrossViewCosmosDiT(MinimalV1LVGDiT):
                     cross_view_attn_map=self.cross_view_attn_map,
                     enable_cross_view_attn=self.enable_cross_view_attn,
                     v_split_mode=self.v_split_mode,
+                    cross_view_past=self.cross_view_past,
+                    cross_view_future=self.cross_view_future,
+                    cross_view_dual=self.cross_view_dual,
                 )
                 for _ in range(self.num_blocks)
             ]

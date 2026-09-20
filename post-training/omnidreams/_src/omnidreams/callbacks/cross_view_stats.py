@@ -156,6 +156,39 @@ class CrossViewStats(EveryN):
             out["param_ratio_per_block"] = ratios
         return out
 
+    def _dt_bias_stats(self, blocks: list) -> Optional[dict]:
+        """Mean dt_bias per dt, averaged over heads and blocks (temporal cross-view only).
+
+        dt_bias[h, c] is the logit bias of the neighbour frame at dt = c - future; it starts at
+        `dt_bias_init` for dt != 0 and at 0 for dt == 0, so a rise above the init value means the
+        branch is actually pulling in other frames. FSDP shards it over heads (dim 0), columns stay
+        intact, so summing locally and reducing is enough.
+        """
+        # the window lives either in cross_view_attn or, in the dual nets, in cross_view_temporal_attn
+        name = next(
+            (n for n in ("cross_view_attn", "cross_view_temporal_attn") if hasattr(getattr(blocks[0], n, None), "dt_bias")),
+            None,
+        )
+        if name is None:
+            return None
+        cv = getattr(blocks[0], name)
+        n_dt = cv.dt_bias.shape[1]
+        sums, counts = [0.0] * n_dt, 0.0
+        for b in blocks:
+            mod = getattr(b, name, None)
+            if mod is None:  # blocks without a window (should not happen in a real net, but stay quiet)
+                continue
+            w = mod.dt_bias
+            w = w.to_local() if hasattr(w, "to_local") else w
+            w = w.detach().float()
+            if w.numel():
+                sums = [s + v for s, v in zip(sums, w.sum(0).tolist())]
+                counts += w.shape[0]
+        flat = _reduce(sums + [counts])
+        sums, counts = flat[:n_dt], flat[n_dt]
+        means = [s / counts if counts else float("nan") for s in sums]
+        return {f"dt_bias_mean_dt{c - cv.future}": m for c, m in enumerate(means)}
+
     # ------------------------------------------------------------- activations
 
     def on_validation_start(self, model: ImaginaireModel, dataloader_val, iteration: int = 0) -> None:
@@ -239,8 +272,12 @@ class CrossViewStats(EveryN):
             return
 
         stats = self._param_stats(blocks)
+        dt_stats = self._dt_bias_stats(blocks)  # collective, must run on every rank
         if stats is None or not distributed.is_rank0():
             return
+        if dt_stats is not None:
+            stats = {**stats, **dt_stats}
+            log.info(f"[iter {iteration}] cross-view dt_bias: " + " ".join(f"{k.split('_')[-1]}={v:.3f}" for k, v in dt_stats.items()))
 
         log.info(
             f"[iter {iteration}] cross-view веса к self-attn: "

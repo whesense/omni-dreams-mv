@@ -30,6 +30,8 @@ case "$STAGE" in
   1a)        EXP="mv_1a_view_emb_cosmos2_2B_3frontal" ;;
   1b)        EXP="mv_1b_crossview_cosmos2_2B_3frontal" ;;
   1c|1c_93f) EXP="mv_1c_hdmap_teacher_cosmos2_2B_3frontal_93f" ;;
+  1c_t)      EXP="mv_1c_temporal_crossview_cosmos2_2B_3frontal" ;;
+  1c_td)     EXP="mv_1c_dual_temporal_crossview_cosmos2_2B_3frontal" ;;
   1c_153f)   EXP="mv_1c_hdmap_teacher_cosmos2_2B_3frontal_153f" ;;
   1c_189f)   EXP="mv_1c_hdmap_teacher_cosmos2_2B_3frontal_189f" ;;
   2a_a)      EXP="mv_2a_causal_df_chunk2_cosmos2_2B_3frontal" ;;
@@ -39,7 +41,7 @@ case "$STAGE" in
   l0_long)   EXP="mv_l0_sf_dmd_chunk2_hdmap_3frontal_longteacher";  CONFIG="$SF_CONFIG" ;;
   *)
     echo "Unknown stage '$STAGE'. Choose one of:" >&2
-    echo "  1a | 1b | 1c_93f | 1c_153f | 1c_189f | 2a_a | 2a_b | l0_short | l0_long_153f | l0_long" >&2
+    echo "  1a | 1b | 1c_93f | 1c_153f | 1c_189f | 1c_t | 1c_td | 2a_a | 2a_b | l0_short | l0_long_153f | l0_long" >&2
     exit 1
     ;;
 esac

@@ -410,6 +410,49 @@ STAGE_1C_MV_HDMAP_153F: LazyDict = _stage_1c_hdmap(
     load_path=PATH_STAGE_1C_93F_CHECKPOINT,
 )
 
+# stage 1c_t with temporal cross view attention
+STAGE_1C_MV_CROSSVIEW_TEMPORAL: LazyDict = LazyDict(
+    {
+        **STAGE_1C_MV_HDMAP_93F,
+        "defaults": [
+            {"override /net": "bidirectional_crossview_cosmos_hdmap_temporal_3frontal"}
+            if not isinstance(_d, str) and "override /net" in _d
+            else _d
+            for _d in STAGE_1C_MV_HDMAP_93F["defaults"]
+        ],
+        "job": dict(
+            group="omnidreams_mv",
+            name="mv_1c_temporal_crossview_cosmos2_2B_3frontal",
+            wandb_mode="disabled",
+        ),
+        "checkpoint": dict(
+            **{k: v for k, v in STAGE_1C_MV_HDMAP_93F["checkpoint"].items() if k != "load_path"},
+            load_path=PATH_STAGE_1B_CHECKPOINT,
+        ),
+    },
+    flags={"allow_objects": True},
+)
+
+
+# Same as 1c_t, but every block keeps its per-frame cross-view and gains a second, temporal one.
+STAGE_1C_MV_CROSSVIEW_DUAL_TEMPORAL: LazyDict = LazyDict(
+    {
+        **STAGE_1C_MV_CROSSVIEW_TEMPORAL,
+        "defaults": [
+            {"override /net": "bidirectional_crossview_cosmos_hdmap_dual_temporal_3frontal"}
+            if not isinstance(_d, str) and "override /net" in _d
+            else _d
+            for _d in STAGE_1C_MV_CROSSVIEW_TEMPORAL["defaults"]
+        ],
+        "job": dict(
+            group="omnidreams_mv",
+            name="mv_1c_dual_temporal_crossview_cosmos2_2B_3frontal",
+            wandb_mode="disabled",
+        ),
+    },
+    flags={"allow_objects": True},
+)
+
 
 # Stage 2a — mid-training for autoregressive generation (causal student-init).
 def _stage_2a_causal(name: str, hdmap: bool, load_path: str) -> LazyDict:
@@ -555,6 +598,8 @@ cs = ConfigStore.instance()
 for _item in [
     STAGE_1A_MV_VIEW_EMB,
     STAGE_1B_MV_CROSSVIEW,
+    STAGE_1C_MV_CROSSVIEW_TEMPORAL,
+    STAGE_1C_MV_CROSSVIEW_DUAL_TEMPORAL,
     STAGE_1C_MV_HDMAP_93F,
     STAGE_1C_MV_HDMAP_153F,
     STAGE_1C_MV_HDMAP_189F,
