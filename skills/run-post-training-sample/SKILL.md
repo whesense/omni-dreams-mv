@@ -27,9 +27,9 @@ upstream bugs — surface them.
 * [`post-training/README.md`](../../post-training/README.md) — release tree
   overview.
 
-The release tree itself lives at `post-training/`. It is **never edited in
-place** — every adaptation goes through this `samples/post-training/`
-directory.
+The release tree itself lives at `post-training/`. Upstream it is synced from an
+internal source; prefer `samples/post-training/` for adaptations that are purely
+sample-side.
 
 ## Hardware
 
@@ -85,13 +85,19 @@ Model License on each gated repo listed in
 
 ## Step 1 — pick a launch shape per experiment
 
-The three release experiments and their per-config defaults:
+The release experiments and their per-config defaults:
 
 | Exp | Hydra `experiment=` | Default `fsdp_shard_size` | Default `context_parallel_size` | Default world size | Min H100 |
 |----:|----------------------|---:|---:|---:|---:|
 | **E1** student-init (L2a)         | `causal_cosmos2_2B_single_view_chunk2_t24_hdmap_vae` | 8  | 4  | 32  | **8**  |
 | **E2** bidirectional teacher (L1b)| `teacher_cosmos2_2B_single_view_t24_hdmap_vae`        | 8  | 8  | 64  | **8**  |
 | **E3** self-forcing distillation (L0) | `cosmos_v2_2b_SF_res720p_fps30_i2v_hdmap_chunk2_vae_encode_loc6_release` | 8  | 1  | 8   | **8**  |
+| **E4** teacher + static-recon (L1b) | `teacher_cosmos2_2B_single_view_t24_hdmap_static_recon_vae` | 8  | 8  | 64  | **8**  |
+
+E4 is E2 with a second hint branch conditioned on per-frame static
+reconstructions; it needs `data/static_recon/<camera_key>/<uuid>.mp4` staged
+alongside the RGB and HD-map clips. See
+[`QUICKSTART.md`](../../samples/post-training/QUICKSTART.md).
 
 The launcher wrapper `samples/post-training/torchrun_smoke.sh` invokes E1/E2
 with `fsdp_shard_size=8 context_parallel_size=8` (single-node 8-GPU smoke
@@ -258,15 +264,13 @@ Acceptance:
 
 ## Hard rules
 
-1. Never edit anything inside `post-training/`. If a fix has to land
-   there, surface it; the maintainer will push upstream and re-vendor.
-2. Don't bypass `triton_per_rank_wrap.sh`. It exists to defeat a real
+1. Don't bypass `triton_per_rank_wrap.sh`. It exists to defeat a real
    `os.replace ENOTEMPTY` race when 8 ranks compile identical Triton
    kernels on a Lustre filesystem.
-3. Don't add or modify dataset path strings in this directory unless you
+2. Don't add or modify dataset path strings in this directory unless you
    are intentionally tracking the relocation. The path lives in QUICKSTART;
    `setup_env.sh` reads from it. Reduce duplication, don't add it.
-4. Don't `git push --force` on shared branches; don't skip git hooks.
+3. Don't `git push --force` on shared branches; don't skip git hooks.
 
 If you hit something not covered above, prefer reading
 [`post-training/docs/setup.md`](../../post-training/docs/setup.md) before

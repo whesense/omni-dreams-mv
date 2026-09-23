@@ -437,6 +437,7 @@ class AugmentationConfig:
     camera_caption_key_mapping: dict[CameraKeyType, str] = DEFAULT_CAPTION_KEY_MAPPING
     camera_video_key_mapping: dict[CameraKeyType, str] = DEFAULT_VIDEO_KEY_MAPPING
     camera_control_key_mapping: Optional[dict[CameraKeyType, str]] = None
+    camera_static_recon_key_mapping: Optional[dict[CameraKeyType, str]] = None
     position_to_camera_mapping: Optional[dict[int, CameraKeyType]] = None
     add_view_prefix_to_caption: bool = False
     camera_prefix_mapping: Optional[dict[CameraKeyType, str]] = DEFAULT_CAPTION_PREFIXES
@@ -452,6 +453,7 @@ class AugmentationConfig:
                 "camera_caption_key_mapping",
                 "camera_video_key_mapping",
                 "camera_control_key_mapping",
+                "camera_static_recon_key_mapping",
                 "camera_prefix_mapping",
             ]:
                 attr = getattr(self, attr_name)

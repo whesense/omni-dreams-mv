@@ -19,13 +19,14 @@
 # this file as a Python module. Side-effect of import:
 #   1. Pulls in the vendored hydra config, which calls
 #      `import_all_modules_from_package("omnidreams.experiments", reload=True)`
-#      and registers the three release-side experiments (L0/L1b/L2a) with
-#      hydra's ConfigStore.
-#   2. Imports the sample-side experiment override and registers it under
-#      its own name.
+#      and registers the release-side experiments (L0/L1b/L2a, plus the
+#      static-recon teacher) with hydra's ConfigStore.
+#   2. Imports the sample-side experiment overrides and registers them under
+#      their own names.
 #
-# After this module is imported, `--experiment=exp_pai_nurec_sv_hdmap` resolves
-# to the override defined in exp_pai_nurec_sv_hdmap.py.
+# After this module is imported, `--experiment=exp_pai_nurec_sv_hdmap` and
+# `--experiment=exp_pai_nurec_sv_hdmap_static_recon` resolve to the overrides
+# defined in exp_pai_nurec_sv_hdmap.py / exp_pai_nurec_sv_hdmap_static_recon.py.
 from __future__ import annotations
 
 # noqa: F401 — vendored config imports trigger registration as side effects.
@@ -33,10 +34,13 @@ from omnidreams._src.omnidreams.configs.causal_cosmos2.config import make_config
 from hydra.core.config_store import ConfigStore
 
 from configs.exp_pai_nurec_sv_hdmap import exp_pai_nurec_sv_hdmap
+from configs.exp_pai_nurec_sv_hdmap_static_recon import exp_pai_nurec_sv_hdmap_static_recon
 
-ConfigStore.instance().store(
-    group="experiment",
-    package="_global_",
-    name=exp_pai_nurec_sv_hdmap["job"]["name"],
-    node=exp_pai_nurec_sv_hdmap,
-)
+cs = ConfigStore.instance()
+for _exp in [exp_pai_nurec_sv_hdmap, exp_pai_nurec_sv_hdmap_static_recon]:
+    cs.store(
+        group="experiment",
+        package="_global_",
+        name=_exp["job"]["name"],
+        node=_exp,
+    )

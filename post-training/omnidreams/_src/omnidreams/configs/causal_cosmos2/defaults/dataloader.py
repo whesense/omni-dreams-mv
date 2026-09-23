@@ -33,5 +33,8 @@ DEFAULT_CAPTION_KEY_MAPPING = dict(zip(DEFAULT_CAMERAS, [f"metas_{k}" for k in D
 DEFAULT_CONTROL_KEY_MAPPING: dict[str, str] = {
     camera_name: f"world_scenario_{camera_name}" for i, camera_name in INDEX_TO_CAMERA_MAPPING.items()
 }
+DEFAULT_STATIC_RECON_KEY_MAPPING: dict[str, str] = {
+    camera_name: f"static_recon_{camera_name}" for i, camera_name in INDEX_TO_CAMERA_MAPPING.items()
+}
 
 
