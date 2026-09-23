@@ -239,6 +239,7 @@ def test_default_include_globs_select_training_media(monkeypatch: pytest.MonkeyP
     assert prepare._default_include_globs() == [
         "*_rgb.mp4",
         "*_hdmap.mp4",
+        "*_static_recon.mp4",
         "*_prompt.txt",
         "*.prompt.txt",
     ]
@@ -308,7 +309,13 @@ def test_stage_1_passes_revision_include_ignore_to_download(
     prepare.stage_1_hf_dataset(
         data_dir, repo="org/repo", subpath="", force=False, dry_run=False
     )
-    assert captured["include"] == ["*_rgb.mp4", "*_hdmap.mp4", "*_prompt.txt", "*.prompt.txt"]
+    assert captured["include"] == [
+        "*_rgb.mp4",
+        "*_hdmap.mp4",
+        "*_static_recon.mp4",
+        "*_prompt.txt",
+        "*.prompt.txt",
+    ]
     assert captured["ignore"] == []
     assert captured["revision"] == "26.01"
     # the fanout links the mp4 but never the .usdz into the camera tree

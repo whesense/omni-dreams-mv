@@ -219,34 +219,40 @@ class CausalJointCosmosModel(Text2WorldModelRectifiedFlow):
             # Copy weights from net to net_ema after both are properly initialized
             self.net_ema_worker.copy_to(src_model=self.net, tgt_model=self.net_ema)
 
-    def broadcast_split_for_model_parallelsim(self, x0_B_C_T_H_W, condition, epsilon_B_C_T_H_W, sigma_B_T):
+    def broadcast_split_for_model_parallelsim(
+        self, x0_B_C_T_H_W, condition, epsilon_B_C_T_H_W, sigma_B_T, split: bool | None = None
+    ):
         """
         Broadcast and split the input data and condition for model parallelism.
         Supports split_cp_in_model toggle: when False, only broadcasts without splitting.
+
+        `split` overrides split_cp_in_model for this call, for callers whose main tensor
+        follows a different CP convention (see generate_samples_from_batch).
         """
+        split_cp_in_model = self.config.split_cp_in_model if split is None else split
         cp_group = self.get_context_parallel_group()
         cp_size = 1 if cp_group is None else cp_group.size()
         if condition.is_video and cp_size > 1:
             if x0_B_C_T_H_W is not None:
-                if self.config.split_cp_in_model:
+                if split_cp_in_model:
                     x0_B_C_T_H_W = broadcast_split_tensor(x0_B_C_T_H_W, seq_dim=2, process_group=cp_group)
                 else:
                     x0_B_C_T_H_W = broadcast(x0_B_C_T_H_W, cp_group)
             if epsilon_B_C_T_H_W is not None:
-                if self.config.split_cp_in_model:
+                if split_cp_in_model:
                     epsilon_B_C_T_H_W = broadcast_split_tensor(epsilon_B_C_T_H_W, seq_dim=2, process_group=cp_group)
                 else:
                     epsilon_B_C_T_H_W = broadcast(epsilon_B_C_T_H_W, cp_group)
             if sigma_B_T is not None:
                 assert sigma_B_T.ndim == 2, "sigma_B_T should be 2D tensor"
                 if (
-                    sigma_B_T.shape[-1] == 1 or not self.config.split_cp_in_model
+                    sigma_B_T.shape[-1] == 1 or not split_cp_in_model
                 ):  # single sigma is shared across all frames
                     sigma_B_T = broadcast(sigma_B_T, cp_group)
                 else:  # different sigma for each frame
                     sigma_B_T = broadcast_split_tensor(sigma_B_T, seq_dim=1, process_group=cp_group)
             if condition is not None:
-                condition = condition.broadcast(cp_group, split=self.config.split_cp_in_model)
+                condition = condition.broadcast(cp_group, split=split_cp_in_model)
             self.net.enable_context_parallel(cp_group)
         else:
             self.net.disable_context_parallel()
@@ -501,29 +507,57 @@ class CausalJointCosmosModel(Text2WorldModelRectifiedFlow):
         # Sample noise and timesteps
         epsilon_B_C_T_H_W = torch.randn(x0_B_C_T_H_W.size(), **self.flow_matching_kwargs)
         batch_size = x0_B_C_T_H_W.size()[0]
-        t_B = self.rectified_flow.sample_train_time(batch_size).to(**self.flow_matching_kwargs)
-        t_B_1 = rearrange(t_B, "b -> b 1")
+        num_frames = x0_B_C_T_H_W.size()[2]
 
-        # Handle model parallelism
-        x0_B_C_T_H_W, condition, epsilon_B_C_T_H_W, t_B_1 = self.broadcast_split_for_model_parallelsim(
-            x0_B_C_T_H_W, condition, epsilon_B_C_T_H_W, t_B_1
-        )
+        # Branch on noise_scheme like training_step does: diffusion forcing needs a
+        # per-frame timestep tensor [B, T], while the single global timestep [B, 1]
+        # below only matches consistent_noise training.
+        if self.noise_scheme == "consistent_noise":
+            t_B = self.rectified_flow.sample_train_time(batch_size).to(**self.flow_matching_kwargs)
+            t_B_1 = rearrange(t_B, "b -> b 1")
 
-        timesteps = self.rectified_flow.get_discrete_timestamp(t_B_1, self.flow_matching_kwargs)
-        sigmas = self.rectified_flow.get_sigmas(timesteps, self.flow_matching_kwargs)
+            x0_B_C_T_H_W, condition, epsilon_B_C_T_H_W, t_B_1 = self.broadcast_split_for_model_parallelsim(
+                x0_B_C_T_H_W, condition, epsilon_B_C_T_H_W, t_B_1
+            )
 
-        # Get interpolated state and target velocity
-        xt_B_C_T_H_W, vt_B_C_T_H_W = self.rectified_flow.get_interpolation(epsilon_B_C_T_H_W, x0_B_C_T_H_W, sigmas)
+            timesteps = self.rectified_flow.get_discrete_timestamp(t_B_1, self.flow_matching_kwargs)
+            sigmas = self.rectified_flow.get_sigmas(timesteps, self.flow_matching_kwargs)
+            xt_B_C_T_H_W, vt_B_C_T_H_W = self.rectified_flow.get_interpolation(
+                epsilon_B_C_T_H_W, x0_B_C_T_H_W, sigmas
+            )
 
-        # Forward pass through network
-        vt_pred_B_C_T_H_W = self.denoise(xt_B_C_T_H_W, timesteps, condition, noise=epsilon_B_C_T_H_W)
+            vt_pred_B_C_T_H_W = self.denoise(xt_B_C_T_H_W, timesteps, condition, noise=epsilon_B_C_T_H_W)
 
-        # Compute loss (same as training consistent_noise path)
-        time_weights_B = self.rectified_flow.train_time_weight(timesteps, self.flow_matching_kwargs)
-        per_instance_loss = torch.mean(
-            (vt_pred_B_C_T_H_W - vt_B_C_T_H_W) ** 2, dim=list(range(1, vt_pred_B_C_T_H_W.dim()))
-        )
-        loss = torch.mean(time_weights_B * per_instance_loss)
+            time_weights_B = self.rectified_flow.train_time_weight(timesteps, self.flow_matching_kwargs)
+            per_instance_loss = torch.mean(
+                (vt_pred_B_C_T_H_W - vt_B_C_T_H_W) ** 2, dim=list(range(1, vt_pred_B_C_T_H_W.dim()))
+            )
+            loss = torch.mean(time_weights_B * per_instance_loss)
+        elif self.noise_scheme == "diffusion_forcing":
+            t_B_T = self.sample_train_time(batch_size, num_frames, x0_B_C_T_H_W.shape)
+
+            x0_B_C_T_H_W, condition, epsilon_B_C_T_H_W, t_B_T = self.broadcast_split_for_model_parallelsim(
+                x0_B_C_T_H_W, condition, epsilon_B_C_T_H_W, t_B_T
+            )
+
+            timesteps_B_T = self.rectified_flow.get_discrete_timestamp(t_B_T, self.flow_matching_kwargs)
+            sigmas_B_T = self.rectified_flow.get_sigmas(
+                timesteps_B_T.reshape(-1, 1),
+                self.flow_matching_kwargs,
+            ).reshape(batch_size, -1)
+            xt_B_C_T_H_W, vt_B_C_T_H_W = self.rectified_flow.get_interpolation_multiple_timesteps(
+                epsilon_B_C_T_H_W, x0_B_C_T_H_W, sigmas_B_T
+            )
+
+            vt_pred_B_C_T_H_W = self.denoise(xt_B_C_T_H_W, timesteps_B_T, condition, noise=epsilon_B_C_T_H_W)
+
+            time_weights_B_T = self.rectified_flow.train_time_weight(
+                timesteps_B_T.reshape(-1, 1), self.flow_matching_kwargs
+            ).reshape(batch_size, -1)
+            per_instance_loss = torch.mean((vt_pred_B_C_T_H_W - vt_B_C_T_H_W) ** 2, dim=[1, 3, 4])
+            loss = torch.mean(time_weights_B_T * per_instance_loss)
+        else:
+            raise NotImplementedError(f"validation_step not implemented for noise_scheme: {self.noise_scheme}")
 
         output_batch = {
             "val_flow_loss": loss.detach(),
@@ -733,9 +767,12 @@ class CausalJointCosmosModel(Text2WorldModelRectifiedFlow):
             num_conditional_frames_per_view=num_conditional_frames,
         )
 
-        _, condition, _, _ = self.broadcast_split_for_model_parallelsim(x0, condition, None, None)
+        # split=False: the sampling loop keeps its noise state full-length across CP ranks
+        # (the net splits internally), so the condition must stay full-length too —
+        # splitting it here size-mismatches the two inside net.forward.
+        _, condition, _, _ = self.broadcast_split_for_model_parallelsim(x0, condition, None, None, split=False)
         if guidance != 1.0:
-            _, uncondition, _, _ = self.broadcast_split_for_model_parallelsim(x0, uncondition, None, None)
+            _, uncondition, _, _ = self.broadcast_split_for_model_parallelsim(x0, uncondition, None, None, split=False)
 
         # For inference, check if parallel_state is initialized
         if parallel_state.is_initialized():

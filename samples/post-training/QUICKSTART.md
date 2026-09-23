@@ -101,7 +101,7 @@ If you are using another authorized Hugging Face org, export
 
 `setup_env.sh` is idempotent. It downloads checkpoints + gated NVIDIA models
 into `$OMNI_CACHE_DIR/huggingface/hub/`, populates the sample dataset under
-`post-training/data/{video,hdmap,caption}/<camera>/` (by invoking `prepare.py`,
+`post-training/data/{video,hdmap,static_recon,caption}/<camera>/` (by invoking `prepare.py`,
 which `snapshot_download`s the HF dataset and symlinks its per-scene layout
 into the per-camera layout the dataloader expects), and patches the venv's
 `VIRTUAL_ENV` path. Re-run it after a re-vendor or a cache wipe.
@@ -155,7 +155,8 @@ shipped values are placeholders for the maintainer's cluster).
 
 ### Direct torchrun (single rented 8-GPU node, no Slurm)
 
-The three experiments are the release training pipeline:
+The release training pipeline is three experiments, plus a static-recon
+variant of the teacher (E4, see below):
 
 - **E1 student-init (L2a)** initializes and fine-tunes the causal student on
   HDMap-conditioned driving clips.
@@ -174,6 +175,7 @@ arguments or Hydra syntax.
 bash samples/post-training/torchrun_smoke.sh 1   # E1 student-init  (L2a)
 bash samples/post-training/torchrun_smoke.sh 2   # E2 teacher       (L1b)
 bash samples/post-training/torchrun_smoke.sh 3   # E3 self-forcing  (L0)
+bash samples/post-training/torchrun_smoke.sh 4   # E4 teacher + static-recon
 ```
 
 Iter 1 is ~85–90s on Hopper (checkpoint load + torch.compile graph build).
@@ -181,6 +183,65 @@ Iter 2+ settle to ~10s for E1/E2 and ~30s for E3. With `repeat_factor=200`
 on the <200-clip sample, all three experiments train past their acceptance
 threshold without dataloader exhaustion; E1/E2 run to `max_iter` (10000+),
 E3 runs to `max_iter=10000`.
+
+### Static-recon conditioning (E4)
+
+E4 is the E2 teacher with a second hint branch, `control_input_static_recon`,
+alongside HD-map conditioning. The hint is a per-frame VGGT static
+reconstruction of the same scene, and the dataset needs one clip per scene
+next to the RGB and HD-map clips:
+
+```
+data/static_recon/<camera_key>/<uuid>.mp4
+```
+
+`prepare.py` stages these automatically from a source tree that ships
+`<camera_key>_static_recon.mp4`; scenes without them are still trainable, but
+E4 only sees the scenes that have one. The HD-map branch is inherited from
+the L1b checkpoint; the static-recon branch starts at zero and is learned
+during the run.
+
+To continue from an existing static-recon checkpoint rather than from L1b:
+
+```bash
+bash samples/post-training/torchrun_smoke.sh 4 \
+  job.name=<a_name_with_no_checkpoints_yet> \
+  checkpoint.load_path=/abs/path/to/<run>/checkpoints/iter_000010000 \
+  checkpoint.load_training_state=false \
+  dataloader_train.data_root=/abs/path/to/train \
+  dataloader_val.data_root=/abs/path/to/val \
+  dataloader_val.val_holdout_frac=1.0 dataloader_train.val_holdout_frac=0.0 \
+  trainer.max_iter=10000 "scheduler.cycle_lengths=[10000]" checkpoint.save_iter=1000
+```
+
+Two things to know before that first run:
+
+- The checkpoint directory is derived from `job.name`, and an existing
+  `<output>/<job.name>/checkpoints/latest_checkpoint.txt` takes priority over
+  `checkpoint.load_path`. Resuming from someone else's checkpoint needs a
+  `job.name` that has none of its own.
+- `checkpoint.load_training_state=false` loads weights only: the optimizer,
+  scheduler and iteration counter restart at zero, so set
+  `scheduler.cycle_lengths` to the new run's `trainer.max_iter` or the
+  learning rate never decays.
+
+Weights are loaded per key and a key the checkpoint does not carry is skipped
+silently, which would leave the static-recon branch at its zero
+initialization. To check a checkpoint against the config that will load it,
+before spending GPU hours:
+
+```bash
+post-training/.venv/bin/python samples/post-training/check_checkpoint.py \
+  /abs/path/to/<run>/checkpoints/iter_000010000
+```
+
+To generate one scene from a checkpoint (1 GPU):
+
+```bash
+CKPT=/abs/path/to/<run>/checkpoints/iter_000010000 \
+  bash samples/post-training/infer_scene.sh \
+    dataloader_train.data_root=/abs/path/to/val
+```
 
 ### Slurm
 

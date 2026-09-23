@@ -17,7 +17,14 @@
 # Primary launcher: torchrun on a single compute node. Defaults to 8 GPUs.
 #
 # Usage (from the repo root):
-#   bash samples/post-training/torchrun_smoke.sh <1|2|3> [hydra-overrides...]
+#   bash samples/post-training/torchrun_smoke.sh <1|2|3|4> [hydra-overrides...]
+#
+# 1/2/3 are the plain-hdmap release experiments (student-init / teacher /
+# self-forcing). 4 is the teacher with a second static-recon hint branch; it
+# needs `data/static_recon/<camera_key>/<uuid>.mp4` staged alongside
+# `data/{video,hdmap,caption}`.
+#
+# Multi-node: set NNODES / NODE_RANK / MASTER_ADDR (launch_mpi.sh does this).
 #
 # The supported minimum is NPROC=8. Trailing positional args are forwarded
 # verbatim to scripts.train, so you can override Hydra keys without editing
@@ -34,6 +41,8 @@ EXPERIMENT="${1:-${EXPERIMENT:-1}}"
 EXTRA_ARGS=("$@")
 NPROC="${NPROC:-8}"
 MASTER_PORT="${MASTER_PORT:-12341}"
+NNODES="${NNODES:-1}"
+NODE_RANK="${NODE_RANK:-0}"
 
 check_free_disk_gb() {
   local label="$1"
@@ -118,8 +127,13 @@ cd "$REL"
 export PYTHONPATH="$REL/packages/cosmos-cuda:$REL/packages/cosmos-oss:$REL${PYTHONPATH:+:$PYTHONPATH}"
 
 run_torchrun() {
+  local dist_args=(--nproc_per_node="$NPROC" --master_port="$MASTER_PORT")
+  if (( NNODES > 1 )); then
+    : "${MASTER_ADDR:?MASTER_ADDR must be set when NNODES > 1}"
+    dist_args+=(--nnodes="$NNODES" --node_rank="$NODE_RANK" --master_addr="$MASTER_ADDR")
+  fi
   python -m torch.distributed.run \
-    --nproc_per_node="$NPROC" --master_port="$MASTER_PORT" \
+    "${dist_args[@]}" \
     --no-python "$WRAP" python -m scripts.train "$@"
 }
 
@@ -163,8 +177,18 @@ case "$EXPERIMENT" in
          job.wandb_mode=disabled \
          "$REPEAT" "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}"
     ;;
+  4)
+    echo "=== Experiment 4: Mid-training teacher + static-recon (L1b) ==="
+    run_torchrun \
+      --config=omnidreams/_src/omnidreams/configs/causal_cosmos2/config.py \
+      -- experiment=teacher_cosmos2_2B_single_view_t24_hdmap_static_recon_vae \
+         job.name=teacher_cosmos2_2B_single_view_t24_hdmap_static_recon_vae \
+         model.config.fsdp_shard_size=8 \
+         model_parallel.context_parallel_size=8 \
+         "$REPEAT" "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}"
+    ;;
   *)
-    echo "ERROR: EXPERIMENT must be 1, 2, or 3 (got: $EXPERIMENT)" >&2
+    echo "ERROR: EXPERIMENT must be 1, 2, 3, or 4 (got: $EXPERIMENT)" >&2
     exit 2
     ;;
 esac

@@ -28,6 +28,7 @@ import argparse
 import collections
 import collections.abc
 import os
+import sys
 from typing import Any
 
 import torch
@@ -169,6 +170,32 @@ def save_output(to_show: list[torch.Tensor], vid_save_path: str, fps: int = 16) 
     log.info(f"save video to {vid_save_path}", rank0_only=True)
 
 
+def _load_dcp_checkpoint(model, config, ckpt_path: str) -> None:
+    """Load a local DCP checkpoint directory (``iter_XXXXXXXXX`` or its ``model`` subdir).
+
+    ``load_model_from_checkpoint`` reads consolidated ``.pt`` weights from a local path,
+    so the sharded checkpoints training writes are loaded here instead.
+    """
+    from omnidreams._src.omnidreams.checkpointer.dcp import (
+        DefaultLoadPlanner,
+        DistributedCheckpointerS3Auto,
+        ModelWrapper,
+        load,
+    )
+
+    model_path = ckpt_path if ckpt_path.rstrip("/").endswith("/model") else os.path.join(ckpt_path, "model")
+    log.info(f"Loading DCP checkpoint from {model_path}")
+    checkpointer = DistributedCheckpointerS3Auto(config.checkpoint, config.job, callbacks=None, disable_async=True)
+    model_wrapper = ModelWrapper(model, load_ema_to_reg=False)
+    state_dict = model_wrapper.state_dict()
+    load(
+        state_dict,
+        storage_reader=checkpointer.get_storage_reader(model_path),
+        planner=DefaultLoadPlanner(allow_partial_load=True),
+    )
+    model_wrapper.load_state_dict(state_dict)
+
+
 class I2VInference:
     """
     Handles the I2V inference process for CausalJointCosmosModel, including model loading,
@@ -185,6 +212,7 @@ class I2VInference:
         shift: float = 5.0,
         num_sampling_steps: int = 35,
         seed: int = 1,
+        experiment_opts: list[str] | None = None,
     ):
         """
         Initializes the I2VInference class.
@@ -201,6 +229,7 @@ class I2VInference:
             shift: Shift parameter for the diffusion process.
             num_sampling_steps: Number of sampling steps.
             seed: Random seed for reproducibility.
+            experiment_opts: Hydra overrides applied to the experiment config.
         """
         self.experiment_name = experiment_name
         self.ckpt_path = ckpt_path
@@ -216,6 +245,12 @@ class I2VInference:
 
         misc.set_random_seed(seed=seed, by_rank=True)
 
+        # Local checkpoints that are not consolidated `.pt` files are DCP directories,
+        # loaded below instead of by load_model_from_checkpoint.
+        is_local_dcp = (
+            bool(self.ckpt_path) and not self.ckpt_path.endswith(".pt") and not self.ckpt_path.startswith("s3:")
+        )
+
         # Load the model and config
         self.model, self.config = load_model_from_checkpoint(
             experiment_name=self.experiment_name,
@@ -225,7 +260,11 @@ class I2VInference:
             instantiate_ema=False,
             cache_text_encoder=True,
             local_cache_dir=os.path.expanduser(os.getenv("IMAGINAIRE_CACHE_DIR", "~/.cache/imaginaire")),
+            experiment_opts=experiment_opts,
+            skip_load_model=is_local_dcp,
         )
+        if is_local_dcp:
+            _load_dcp_checkpoint(self.model, self.config, self.ckpt_path)
 
         # Enable context parallel on the model if using context parallelism
         self.rank0 = True
@@ -355,6 +394,15 @@ class I2VInference:
                 data_batch["control_input_hdmap_bbox"] = data_batch["control_input_hdmap_bbox"] / 127.5 - 1.0
             data_batch["control_input_hdmap_bbox"] = torch.clamp(data_batch["control_input_hdmap_bbox"], -1, 1)
 
+        # Same treatment for the static-recon condition: the model VAE-encodes it only if
+        # it arrives normalized, and an un-encoded hint keeps its raw per-frame length,
+        # which then fails the context parallel split.
+        if "control_input_static_recon" in data_batch:
+            data_batch["control_input_static_recon"] = data_batch["control_input_static_recon"].float()
+            if not data_batch.get(IS_PREPROCESSED_KEY, False):
+                data_batch["control_input_static_recon"] = data_batch["control_input_static_recon"] / 127.5 - 1.0
+            data_batch["control_input_static_recon"] = torch.clamp(data_batch["control_input_static_recon"], -1, 1)
+
         data_batch[IS_PREPROCESSED_KEY] = True
         data_batch = to_with_skip_tensor(data_batch, **self.model.tensor_kwargs)
 
@@ -365,8 +413,9 @@ class I2VInference:
             negative_prompt=negative_prompt,
         )
 
-        # Store hdmap for visualization before model processing
+        # Store the hints for visualization before the model encodes them in place
         control_input_hdmap_bbox_viz = data_batch.get("control_input_hdmap_bbox")
+        control_input_static_recon_viz = data_batch.get("control_input_static_recon")
         data_batch = self.model.get_data_batch_with_latent_view_indices(data_batch)
         raw_data, x0, condition = self.model.get_data_and_condition(data_batch)
 
@@ -400,7 +449,9 @@ class I2VInference:
             to_show = [
                 video.float().cpu(),
             ]
-            # Include hdmap in visualization if present
+            # Stack order, top to bottom: hdmap, static-recon, generated video
+            if control_input_static_recon_viz is not None:
+                to_show.insert(0, control_input_static_recon_viz.float().cpu())
             if control_input_hdmap_bbox_viz is not None:
                 to_show.insert(0, control_input_hdmap_bbox_viz.float().cpu())
             if self.context_parallel_size > 1:
@@ -422,8 +473,13 @@ class I2VInference:
             dist.destroy_process_group()
 
 
-def parse_arguments() -> argparse.Namespace:
-    """Parses command-line arguments for the I2V inference script."""
+def parse_arguments() -> tuple[argparse.Namespace, list[str]]:
+    """Parses command-line arguments, plus any Hydra overrides after a bare `--`."""
+    argv = sys.argv[1:]
+    experiment_opts: list[str] = []
+    if "--" in argv:
+        split_at = argv.index("--")
+        argv, experiment_opts = argv[:split_at], argv[split_at + 1 :]
     parser = argparse.ArgumentParser(description="Causal I2V inference script")
     parser.add_argument("--experiment", type=str, required=True, help="Experiment config")
     parser.add_argument(
@@ -483,7 +539,7 @@ def parse_arguments() -> argparse.Namespace:
         action="store_true",
         help="Save output videos with ground truth for visualization",
     )
-    return parser.parse_args()
+    return parser.parse_args(argv), experiment_opts
 
 
 if __name__ == "__main__":
@@ -492,7 +548,7 @@ if __name__ == "__main__":
     torch.backends.cudnn.deterministic = True
     torch.set_grad_enabled(False)
 
-    args = parse_arguments()
+    args, experiment_opts = parse_arguments()
 
     # Initialize the inference handler with context parallel support
     i2v_cli = I2VInference(
@@ -504,6 +560,7 @@ if __name__ == "__main__":
         shift=args.shift,
         num_sampling_steps=args.num_steps,
         seed=args.seed,
+        experiment_opts=experiment_opts,
     )
 
     mem_bytes = torch.cuda.memory_allocated(device=torch.device("cuda" if torch.cuda.is_available() else "cpu"))
