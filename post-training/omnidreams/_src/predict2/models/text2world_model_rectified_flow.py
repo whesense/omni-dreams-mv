@@ -15,7 +15,7 @@ import tqdm
 from einops import rearrange
 from megatron.core import parallel_state
 from torch import Tensor
-from torch.distributed._composable.fsdp import FSDPModule, fully_shard
+from torch.distributed._composable.fsdp import FSDPModule, MixedPrecisionPolicy, fully_shard
 from torch.distributed._tensor.api import DTensor
 from torch.distributed.device_mesh import DeviceMesh
 from torch.nn.modules.module import _IncompatibleKeys
@@ -211,8 +211,8 @@ class Text2WorldModelRectifiedFlow(ImaginaireModel):
                     )
 
                 if self.fsdp_device_mesh:
-                    net.fully_shard(mesh=self.fsdp_device_mesh)
-                    net = fully_shard(net, mesh=self.fsdp_device_mesh, reshard_after_forward=True)
+                    net.fully_shard(mesh=self.fsdp_device_mesh, **self.fsdp_mp_kwargs())
+                    net = fully_shard(net, mesh=self.fsdp_device_mesh, reshard_after_forward=True, **self.fsdp_mp_kwargs())
 
 
                     broadcast_dtensor_model_states(net, self.fsdp_device_mesh)
@@ -254,11 +254,20 @@ class Text2WorldModelRectifiedFlow(ImaginaireModel):
                     self.net_ema_worker.copy_to(src_model=self.net, tgt_model=self.net_ema)
         torch.cuda.empty_cache()
 
+    def fsdp_mp_kwargs(self) -> dict:
+        if not getattr(self.config, "fsdp_fp32_params", False):
+            return {}
+        return {
+            "mp_policy": MixedPrecisionPolicy(
+                param_dtype=self.precision, reduce_dtype=torch.float32, cast_forward_inputs=False
+            )
+        }
+
     def apply_fsdp(self, dp_mesh: DeviceMesh) -> None:
         """Apply FSDP to the net and net_ema."""
         # Back-to-back fully_shard calls allow for wrapping submodules and the top-level module.
-        self.net.fully_shard(mesh=dp_mesh)
-        self.net = fully_shard(self.net, mesh=dp_mesh, reshard_after_forward=True)
+        self.net.fully_shard(mesh=dp_mesh, **self.fsdp_mp_kwargs())
+        self.net = fully_shard(self.net, mesh=dp_mesh, reshard_after_forward=True, **self.fsdp_mp_kwargs())
         broadcast_dtensor_model_states(self.net, dp_mesh)
         if hasattr(self, "net_ema") and self.net_ema:
             # If net_ema is on CPU, move it to CUDA first
@@ -310,7 +319,11 @@ class Text2WorldModelRectifiedFlow(ImaginaireModel):
             self.net_ema.to(dtype=torch.float32)
         if hasattr(self.tokenizer, "reset_dtype"):
             self.tokenizer.reset_dtype()
-        self.net = self.net.to(memory_format=memory_format, **self.tensor_kwargs)
+        if self.fsdp_mp_kwargs() and isinstance(self.net, FSDPModule):
+            # fsdp_fp32_params: parameters stay fp32, FSDP's mp_policy hands bf16 copies to the forward
+            self.net = self.net.to(memory_format=memory_format)
+        else:
+            self.net = self.net.to(memory_format=memory_format, **self.tensor_kwargs)
 
         if hasattr(self.config, "use_torch_compile") and self.config.use_torch_compile:  # compatible with old config
             if torch.__version__ < "2.3":

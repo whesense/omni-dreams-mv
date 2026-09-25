@@ -41,6 +41,10 @@ class CausalJointCosmosMVModelConfig(CausalJointCosmosModelConfig):
     state_t: int = 0
     view_condition_dropout_max: int = 0
     conditional_frames_probs: Optional[Dict[int, float]] = None
+    # First-frame condition per sample: only one camera ({view id: probability}), all cameras
+    # (all_views_condition_prob) or none (the leftover mass). None = the FIRST_RANDOM_N / conditional_frames_probs scheme.
+    single_view_condition_probs: Optional[Dict[int, float]] = None
+    all_views_condition_prob: float = 0.0
 
 
 class CausalJointCosmosMVModel(CausalJointCosmosModel):
@@ -195,6 +199,8 @@ class CausalJointCosmosMVModel(CausalJointCosmosModel):
             num_conditional_frames_per_view=None,
             view_condition_dropout_max=self.config.view_condition_dropout_max,
             conditional_frames_probs=self.config.conditional_frames_probs,
+            single_view_condition_probs=self.config.single_view_condition_probs,
+            all_views_condition_prob=self.config.all_views_condition_prob,
         )
         return raw_state, latent_state, condition
 

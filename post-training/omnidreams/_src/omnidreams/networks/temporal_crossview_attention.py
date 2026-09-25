@@ -89,7 +89,7 @@ class TemporalCrossViewAttention(Attention):
         cross_view_attn_map: dict[int, list[int]],
         past: int = 2,
         future: int = 2,
-        dt_bias_init: float = -4.0,
+        dt_bias_init: float = 0.0,
         kernel_options: dict | None = None,
         **kwargs,
     ) -> None:
@@ -181,9 +181,13 @@ class TemporalCrossViewAttention(Attention):
 class TemporalCrossViewAttentionTE(TemporalCrossViewAttention):
     EXTRA = 8  # smallest channel pad TE / flash-attn accept (head_dim % 8 == 0)
 
-    def __init__(self, *args, **kwargs) -> None:
+    def __init__(self, *args, frames_per_chunk: int = 2, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         from transformer_engine.pytorch.attention import DotProductAttention
+
+        # K/V windows are materialised per query frame (~0.45 GB per frame at 720p, 3 views, window 5):
+        # process that many query frames at a time. Under CP=8 a rank holds 3 frames -> one chunk.
+        self.frames_per_chunk = frames_per_chunk
 
         self.attn_op = DotProductAttention(
             self.n_heads,
@@ -195,22 +199,43 @@ class TemporalCrossViewAttentionTE(TemporalCrossViewAttention):
             attention_type="cross",
             softmax_scale=1.0 / math.sqrt(self.head_dim),  # not 1/sqrt(d + EXTRA)
         )
-        n_ids = max([*self.cross_view_attn_map, *(n for ns in self.cross_view_attn_map.values() for n in ns)]) + 1
-        n_max = max(len(ns) for ns in self.cross_view_attn_map.values())
-        neighbor_ids = torch.full((n_ids, n_max), -1, dtype=torch.long)
-        for view_id, neighbors in self.cross_view_attn_map.items():
-            neighbor_ids[view_id, : len(neighbors)] = torch.tensor(neighbors, dtype=torch.long)
-        self.register_buffer("neighbor_ids", neighbor_ids, persistent=False)
+
+        self._neighbor_ids: dict[torch.device, torch.Tensor] = {}
+
+    def _neighbor_table(self, device: torch.device) -> torch.Tensor:
+        """neighbor_ids[view_id] = neighbour view ids, padded with -1."""
+        if device not in self._neighbor_ids:
+            cv_map = self.cross_view_attn_map
+            n_ids = max([*cv_map, *(n for ns in cv_map.values() for n in ns)]) + 1
+            table = torch.full((n_ids, max(len(ns) for ns in cv_map.values())), -1, dtype=torch.long)
+            for view_id, neighbors in cv_map.items():
+                table[view_id, : len(neighbors)] = torch.tensor(neighbors, dtype=torch.long)
+            self._neighbor_ids[device] = table.to(device)
+        return self._neighbor_ids[device]
 
     def _attend(self, q, k, v, view_indices_B_V: torch.Tensor, t_offset: int) -> torch.Tensor:
+        # every query frame attends independently, so chunks over T_q give exactly the same result
+        n = self.frames_per_chunk
+        # pad K/V to d + EXTRA once here, so the window gather below is the only big copy per chunk
+        k, v = F.pad(k, (0, self.EXTRA)), F.pad(v, (0, self.EXTRA))
+        return torch.cat(
+            [
+                self._attend_chunk(q[:, :, a : a + n], k, v, view_indices_B_V, t_offset + a)
+                for a in range(0, q.shape[2], n)
+            ],
+            dim=2,
+        )
+
+    def _attend_chunk(self, q, k, v, view_indices_B_V: torch.Tensor, t_offset: int) -> torch.Tensor:
         B, V, T_q, S, n_h, d = q.shape
         T_kv = k.shape[2]
         dev = q.device
 
         # 1. tensor position (0..V-1) of every neighbor of every view in this sample, -1 if absent: [B, V, N]
         ids = view_indices_B_V.long()
-        known = ids < self.neighbor_ids.shape[0]
-        nbr_ids = torch.where(known[..., None], self.neighbor_ids[ids.clamp(max=self.neighbor_ids.shape[0] - 1)], -1)
+        table = self._neighbor_table(dev)
+        known = ids < table.shape[0]
+        nbr_ids = torch.where(known[..., None], table[ids.clamp(max=table.shape[0] - 1)], -1)
         match = (nbr_ids[..., None] == ids[:, None, None, :]) & (nbr_ids[..., None] >= 0)  # [B, V, N, V]
         nbr_pos = torch.where(match.any(-1), match.int().argmax(-1), -1)
         N = nbr_pos.shape[-1]
@@ -232,18 +257,16 @@ class TemporalCrossViewAttentionTE(TemporalCrossViewAttention):
         slot_c = torch.arange(W, device=dev).expand(shape).flatten(-2).gather(-1, order)
         M = N * W
 
-        # 4. gather each window's K/V: [B, V, T_q, M, S, h, d]
+        # 4. gather each window's K/V, already padded to d + EXTRA by _attend: [B, V, T_q, M, S, h, d + EXTRA]
         b_idx = torch.arange(B, device=dev)[:, None, None, None]
         k_win = k[b_idx, slot_view, slot_t]
-        v_win = v[b_idx, slot_view, slot_t]
+        v_win = v[b_idx, slot_view, slot_t]  # its extra channels stay zero
 
-        # 5. dt_bias through the extra channels (see class docstring)
+        # 5. dt_bias through the extra channels (see class docstring), written into the fresh gather in place
         q = F.pad(q, (0, self.EXTRA))
         q[..., d] = 1.0
         k_bias = self.dt_bias.t()[slot_c] * math.sqrt(d)  # [B, V, T_q, M, h]
-        k_extra = F.pad(k_bias[..., None], (0, self.EXTRA - 1)).to(k_win.dtype)  # [B, V, T_q, M, h, EXTRA]
-        k_win = torch.cat([k_win, k_extra[:, :, :, :, None].expand(-1, -1, -1, -1, S, -1, -1)], dim=-1)
-        v_win = F.pad(v_win, (0, self.EXTRA))
+        k_win[..., d] = k_bias.to(k_win.dtype)[:, :, :, :, None]  # broadcast over the S tokens of a slot
 
         # 6. TE: batch = (b v t), q_len = S, kv_len = M * S; mask True = dropped
         q = rearrange(q, "b v t s h d -> (b v t) s h d")

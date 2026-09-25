@@ -98,6 +98,7 @@ def register_local_multiview_dataloader(data_root: str = "data", repeat_factor: 
                             num_workers=4,
                             prefetch_factor=2,
                             repeat_factor=repeat_factor,
+                            hdmap_subdir="hdmap",
                         ),
                     )
                     cs.store(
@@ -111,5 +112,6 @@ def register_local_multiview_dataloader(data_root: str = "data", repeat_factor: 
                             batch_size=1,
                             num_workers=2,
                             prefetch_factor=1,
+                            hdmap_subdir="hdmap",
                         ),
                     )

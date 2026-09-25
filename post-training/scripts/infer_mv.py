@@ -168,7 +168,13 @@ def parse_arguments() -> tuple[argparse.Namespace, list[str]]:
     parser.add_argument("--fps", type=int, default=10, help="Frames per second for output video")
     parser.add_argument("--seed", type=int, default=1, help="Random seed")
     parser.add_argument("--num_steps", type=int, default=35, help="Number of sampling steps")
-    parser.add_argument("--num_conditional_frames", type=int, default=1, help="Number of conditional frames per view")
+    parser.add_argument(
+        "--num_conditional_frames",
+        type=lambda s: [int(x) for x in s.split(",")] if "," in s else int(s),
+        default=1,
+        help="Conditional latent frames per view: one int for every view, or a list in the dataloader camera order, "
+        "e.g. 0,1,0 = centre camera only for 3frontal (left, center, right)",
+    )
     parser.add_argument(
         "--use_negative_prompt",
         action="store_true",

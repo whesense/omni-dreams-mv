@@ -27,6 +27,31 @@ from omnidreams._src.predict2.configs.video2world.defaults.conditioner import (
 from omnidreams._src.predict2_multiview.conditioner import MVTextAttr
 
 
+def pick_view_condition(
+    view_ids_B_V: List[List[int]], probs: Dict[int, float], all_views_prob: float = 0.0
+) -> torch.Tensor:
+    """Which cameras give their first latent frame as the condition, per sample.
+
+    probs:          {view id: chance that only this camera is conditioned}
+    all_views_prob: chance that every camera is conditioned
+    leftover mass   1 - sum(probs) - all_views_prob: no conditional frame at all
+    A single view absent from a sample is skipped and the weights are renormalised over what is left.
+    Returns num_conditional_frames_per_view_B_V: [B, V] of 0/1.
+    """
+    B, V = len(view_ids_B_V), len(view_ids_B_V[0])
+    out = torch.zeros(B, V, dtype=torch.int32)
+    none_mass = max(0.0, 1.0 - sum(probs.values()) - all_views_prob)
+    for b, ids in enumerate(view_ids_B_V):
+        options = [vid for vid in probs if vid in ids]
+        weights = [*(probs[v] for v in options), all_views_prob, none_mass]
+        chosen = random.choices([*options, "all", None], weights=weights, k=1)[0]
+        if chosen == "all":
+            out[b] = 1
+        elif chosen is not None:
+            out[b, ids.index(chosen)] = 1
+    return out
+
+
 class ConditionLocation(Enum):
     """
     Enum representing different camera condition locations for anymulti-to-multiview video generation.
@@ -123,6 +148,8 @@ class MultiViewCondition(Video2WorldCondition):
         condition_cam_idx: Optional[int] = None,
         view_condition_dropout_max: int = 0,
         conditional_frames_probs: Optional[Dict[int, float]] = None,
+        single_view_condition_probs: Optional[Dict[int, float]] = None,
+        all_views_condition_prob: float = 0.0,
     ) -> "MultiViewCondition":
         """
         Sets the video conditioning frames for anymulti-to-multiview generation.
@@ -155,6 +182,10 @@ class MultiViewCondition(Video2WorldCondition):
                 a random cam_idx will be selected for each example in the batch.
             view_condition_dropout_max: Optional; If provided and > 0, then a random number of views will be dropped from the conditioning.
 
+            single_view_condition_probs: Optional; {view id: probability}. If set, per example either one camera,
+                all cameras (all_views_condition_prob) or none gives its first latent frame as the condition
+                (see pick_view_condition); it takes precedence over the FIRST_RANDOM_N frame count.
+            all_views_condition_prob: chance that all cameras are conditioned; used with single_view_condition_probs.
             conditional_frames_probs: Optional; Dictionary mapping number of frames to probabilities.
                 If provided, overrides the random_min/max_num_conditional_frames with weighted sampling.
                 Example: {0: 0.5, 1: 0.25, 2: 0.25} for 50% chance of 0 frames, 25% for 1, 25% for 2.
@@ -225,7 +256,14 @@ class MultiViewCondition(Video2WorldCondition):
             )
             any_cam_idx_B_int = any_cam_idx_B[0].cpu().item()
             views_eligible_for_dropout.remove(any_cam_idx_B_int)
-        if ConditionLocation.FIRST_RANDOM_N in condition_locations:
+        if single_view_condition_probs is not None:
+            view_ids_B_V = kwargs["view_indices_B_T"].view(B, sample_n_views, -1)[:, :, 0].tolist()
+            picked_B_V = pick_view_condition(view_ids_B_V, dict(single_view_condition_probs), all_views_condition_prob)
+            log.debug(f"first-frame condition: view ids {view_ids_B_V}, frames per view {picked_B_V.tolist()}")
+            condition_video_input_mask_B_C_V_T_H_W = self.enable_first_random_n_condition(
+                condition_video_input_mask_B_C_V_T_H_W, picked_B_V
+            )
+        elif ConditionLocation.FIRST_RANDOM_N in condition_locations:
             if (
                 num_conditional_frames_per_view is None
                 and random_min_num_conditional_frames_per_view == random_max_num_conditional_frames_per_view

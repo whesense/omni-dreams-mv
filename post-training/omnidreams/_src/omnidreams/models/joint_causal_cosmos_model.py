@@ -109,6 +109,10 @@ class CausalJointCosmosModelConfig(Text2WorldModelRectifiedFlowConfig):
     max_latent_frames_per_gpu: int = 21  # Maximum latent frames per GPU for KV cache sizing
     i2v_use_original_condition: bool = False  # Whether to use original condition for I2V
     split_cp_in_model: bool = True  # Whether to split tensors in context parallelism (vs broadcast only)
+    # True: net parameters (and so AdamW state and checkpoints) stay fp32; FSDP2 casts them to bf16 for compute
+    # and reduces gradients in fp32. False: parameters are cast to bf16 and AdamW updates them in place, which
+    # rounds away steps below a weight's bf16 spacing (|w| > ~0.008 at lr 3e-5, about half the 2B weights).
+    fsdp_fp32_params: bool = False
     # LoRA config alias for backward compatibility with downstream code (e.g. checkpointer/dcp.py)
     lora_config: I4LoraConfig = I4LoraConfig()
     # I2V configs
@@ -213,8 +217,8 @@ class CausalJointCosmosModel(Text2WorldModelRectifiedFlow):
     def apply_fsdp(self, dp_mesh: DeviceMesh) -> None:
         """Apply FSDP to the net and net_ema."""
         # Back-to-back fully_shard calls allow for wrapping submodules and the top-level module.
-        self.net.fully_shard(mesh=dp_mesh)
-        self.net = fully_shard(self.net, mesh=dp_mesh, reshard_after_forward=True)
+        self.net.fully_shard(mesh=dp_mesh, **self.fsdp_mp_kwargs())
+        self.net = fully_shard(self.net, mesh=dp_mesh, reshard_after_forward=True, **self.fsdp_mp_kwargs())
         broadcast_dtensor_model_states(self.net, dp_mesh)
         if hasattr(self, "net_ema") and self.net_ema:
             # If net_ema is on CPU, move it to CUDA first

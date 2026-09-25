@@ -4,7 +4,7 @@
 import os
 
 from hydra.core.config_store import ConfigStore
-from omnidreams.checkpoints_omnidreams import register_checkpoints
+from omnidreams.checkpoints_omnidreams import UUID_L1B_TEACHER, register_checkpoints
 
 register_checkpoints()
 
@@ -15,6 +15,7 @@ from omnidreams._src.omnidreams.callbacks.control_branch_stats import ControlBra
 from omnidreams._src.omnidreams.callbacks.cross_view_stats import CrossViewStats
 from omnidreams._src.omnidreams.callbacks.tensorboard_logger import TensorBoardLogger
 from omnidreams._src.omnidreams.callbacks.val_loss_computation import ValLossComputation
+from omnidreams._src.omnidreams.configs.causal_cosmos2_multiview.defaults.net import AV2_3FRONTAL_CAMERA_TO_VIEW_ID
 
 # Cosmos-Predict2.5-2B base (pre-trained, rectified-flow T2V). Registered in
 # `cosmos_oss.checkpoints_predict2`; `download_checkpoint(uri)` resolves this s3
@@ -433,6 +434,9 @@ STAGE_1C_MV_CROSSVIEW_TEMPORAL: LazyDict = LazyDict(
     flags={"allow_objects": True},
 )
 
+# fp32 parameters + FSDP2 mixed precision (bf16 compute) for the temporal runs: with bf16 parameters AdamW at
+# lr 3e-5 cannot move weights above ~0.008 in magnitude (dt_bias stayed at its init). Other stages unchanged.
+STAGE_1C_MV_CROSSVIEW_TEMPORAL.model.config.fsdp_fp32_params = True
 
 # Same as 1c_t, but every block keeps its per-frame cross-view and gains a second, temporal one.
 STAGE_1C_MV_CROSSVIEW_DUAL_TEMPORAL: LazyDict = LazyDict(
@@ -451,6 +455,69 @@ STAGE_1C_MV_CROSSVIEW_DUAL_TEMPORAL: LazyDict = LazyDict(
         ),
     },
     flags={"allow_objects": True},
+)
+
+
+# Stage 1c-sv1: SV omni teacher + the classic per-frame omni cross-view block with the adjacent-camera map
+# (left <-> centre <-> right), HD-map branch always on (no control gate, so the SV teacher's trained HD-map branch
+# works from step 0), fp32 parameters. First-frame condition per sample:
+#   one camera 60% (centre 40 / left 10 / right 10), all three 30%, none 10%.
+# use_video_condition dropout is off: it zeroed the conditional frames while the mask still said "conditioned",
+# a state inference never produces (edit_for_inference forces it on); "none" is now an explicit, masked case.
+STAGE_1C_MV_SV_CROSSVIEW_MIXCOND: LazyDict = LazyDict(
+    {
+        **STAGE_1C_MV_HDMAP_93F,
+        "job": dict(
+            group="omnidreams_mv",
+            name="mv_1c_sv_crossview_mixcond_cosmos2_2B_3frontal",
+            wandb_mode="disabled",
+        ),
+        "checkpoint": dict(
+            **{k: v for k, v in STAGE_1C_MV_HDMAP_93F["checkpoint"].items() if k != "load_path"},
+            load_path=UUID_L1B_TEACHER,  # SV teacher: no cross-view / view embeddings yet -> strict_resume=False
+        ),
+    },
+    flags={"allow_objects": True},
+)
+_cfg = STAGE_1C_MV_SV_CROSSVIEW_MIXCOND.model.config
+_cfg.net.use_control_gate = False
+# _cfg.fsdp_fp32_params = True
+_cfg.single_view_condition_probs = {
+    AV2_3FRONTAL_CAMERA_TO_VIEW_ID["camera_ring_front_center"]: 0.4,
+    AV2_3FRONTAL_CAMERA_TO_VIEW_ID["camera_ring_front_left"]: 0.1,
+    AV2_3FRONTAL_CAMERA_TO_VIEW_ID["camera_ring_front_right"]: 0.1,
+}
+_cfg.all_views_condition_prob = 0.3  # leftover 0.1: no conditional frame
+_cfg.conditioner.use_video_condition = dict(dropout_rate=0.0)
+
+
+def _with_cross_view_lr(stage: LazyDict, name: str, cross_view_lr: float) -> LazyDict:
+    """Same run, but the cross-view branch (every parameter under *cross_view_attn*: q/k/v/output_proj, norms,
+    dt_bias, layer_norm_cross_view_attn) gets its own lr; the pretrained rest keeps the stage lr (3e-5).
+    The LambdaLR scheduler applies the same warm-up/decay factor to every param group."""
+    out = LazyDict(
+        {
+            **stage,
+            "defaults": [
+                {"override /optimizer": "adamw_lr_overrides"}
+                if not isinstance(_d, str) and "override /optimizer" in _d
+                else _d
+                for _d in stage["defaults"]
+            ],
+            "job": dict(group="omnidreams_mv", name=name, wandb_mode="disabled"),
+        },
+        flags={"allow_objects": True},
+    )
+    out.optimizer.lr_overrides = [{"pattern": "cross_view_attn", "lr": cross_view_lr}]
+    return out
+
+
+# 1c-sv1 with a faster cross-view branch: x3.3 and x10 the base lr
+STAGE_1C_MV_SV_CROSSVIEW_MIXCOND_CVLR_1E4 = _with_cross_view_lr(
+    STAGE_1C_MV_SV_CROSSVIEW_MIXCOND, "mv_1c_sv_crossview_mixcond_cvlr1e-4_cosmos2_2B_3frontal", 1e-4
+)
+STAGE_1C_MV_SV_CROSSVIEW_MIXCOND_CVLR_3E4 = _with_cross_view_lr(
+    STAGE_1C_MV_SV_CROSSVIEW_MIXCOND, "mv_1c_sv_crossview_mixcond_cvlr3e-4_cosmos2_2B_3frontal", 3e-4
 )
 
 
@@ -600,6 +667,9 @@ for _item in [
     STAGE_1B_MV_CROSSVIEW,
     STAGE_1C_MV_CROSSVIEW_TEMPORAL,
     STAGE_1C_MV_CROSSVIEW_DUAL_TEMPORAL,
+    STAGE_1C_MV_SV_CROSSVIEW_MIXCOND,
+    STAGE_1C_MV_SV_CROSSVIEW_MIXCOND_CVLR_1E4,
+    STAGE_1C_MV_SV_CROSSVIEW_MIXCOND_CVLR_3E4,
     STAGE_1C_MV_HDMAP_93F,
     STAGE_1C_MV_HDMAP_153F,
     STAGE_1C_MV_HDMAP_189F,

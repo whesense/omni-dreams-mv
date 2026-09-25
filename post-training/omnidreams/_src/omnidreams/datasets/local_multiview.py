@@ -301,6 +301,7 @@ def get_local_multiview_video_loader(
     num_workers: int = 4,
     prefetch_factor: int | None = 1,
     data_root: str = "data",
+    hdmap_subdir: str = "hdmap",
     val_holdout_frac: float = 0.05,
     repeat_factor: int = 1,
     **kwargs: Any,
@@ -332,6 +333,7 @@ def get_local_multiview_video_loader(
         window_random_frame_offset_range=augmentation_config.window_random_frame_offset_range,
         val_holdout_frac=val_holdout_frac,
         repeat_factor=repeat_factor,
+        hdmap_subdir=hdmap_subdir
     )
 
     rank, world = _data_parallel_rank_world()

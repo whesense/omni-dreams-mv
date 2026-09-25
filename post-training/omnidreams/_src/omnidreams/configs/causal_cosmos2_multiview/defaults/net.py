@@ -21,8 +21,13 @@ from omnidreams._src.omnidreams.networks.bidirectional_crossview_hdmap_cosmos im
 AV2_3FRONTAL_CAMERA_TO_VIEW_ID: dict[str, int] = {
     name: i for i, name in enumerate(AV2_FRONTAL_CAMERAS)
 }
-AV2_3FRONTAL_CROSS_VIEW_ATTN_MAP: dict[str, list[str]] = {
-    cam: [other for other in AV2_FRONTAL_CAMERAS if other != cam] for cam in AV2_FRONTAL_CAMERAS
+# AV2_3FRONTAL_CROSS_VIEW_ATTN_MAP: dict[str, list[str]] = {
+#     cam: [other for other in AV2_FRONTAL_CAMERAS if other != cam] for cam in AV2_FRONTAL_CAMERAS
+# }
+AV2_3FRONTAL_CROSS_VIEW_ATTN_MAP = {
+    "camera_ring_front_left":   ["camera_ring_front_center"],
+    "camera_ring_front_center": ["camera_ring_front_left", "camera_ring_front_right"],
+    "camera_ring_front_right":  ["camera_ring_front_center"],
 }
 
 COSMOS_V2_2B_NET_MININET: LazyDict = L(CausalCrossViewCosmosDiT)(
@@ -332,8 +337,8 @@ BIDIRECTIONAL_TEMPORAL_CROSSVIEW: LazyDict = L(BidirectionalCrossViewCosmosDiTHD
     additional_concat_ch=16,
     additional_init_method="random_init",
     use_control_gate=True,
-    cross_view_past=2,
-    cross_view_future=2
+    cross_view_past=8,
+    cross_view_future=8
 )
 
 
