@@ -35,6 +35,7 @@ Source layout (one directory per scene UUID)::
 
     <subpath>/<uuid>/<camera_key>_rgb.mp4       # PAI-NuRec: no UUID prefix
     <subpath>/<uuid>/<camera_key>_hdmap.mp4
+    <subpath>/<uuid>/<camera_key>_static_recon.mp4   # optional: static-recon renders
     <subpath>/<uuid>/<camera_key>_prompt.txt    # PAI-NuRec: per-camera caption
     <subpath>/<uuid>/<uuid>.prompt.txt          # legacy: one caption per scene
     <subpath>/<uuid>/<uuid>.usdz                # multi-TB recon; never trained on
@@ -48,8 +49,9 @@ scene-level ``.prompt.txt`` when present.
 **There is no manifest marking the trainable subset** — a scene is
 trainable iff its directory ships the per-camera training media. We select
 it positively at download time: only ``*_rgb.mp4`` / ``*_hdmap.mp4`` /
-``*_prompt.txt`` (plus the legacy scene-level ``*.prompt.txt``) are
-fetched. That skips the ~740 reconstruction-only scenes, every per-scene
+``*_static_recon.mp4`` / ``*_prompt.txt`` (plus the legacy scene-level
+``*.prompt.txt``) are fetched — static-recon renders are optional and don't
+gate trainability. That skips the ~740 reconstruction-only scenes, every per-scene
 ``.usdz`` (~1.6 TB), and the bare ``camera_front_wide_120fov.mp4`` preview
 (~8.5 GiB) the dataloader never reads — ~10 GiB instead of ~1.65 TB.
 Override the selector with ``OMNI_HF_DATA_INCLUDE`` (e.g. a future run that
@@ -60,6 +62,7 @@ Target layout under ``data_root`` (symlinks; cheap + reversible)::
 
     data/video/<camera_key>/<uuid>.mp4
     data/hdmap/<camera_key>/<uuid>.mp4
+    data/static_recon/<camera_key>/<uuid>.mp4   (optional)
     data/caption/<camera_key>/<uuid>.txt
 
 Idempotent: rerunning with the same args replaces only the symlinks,
@@ -199,13 +202,15 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-# Source filename suffixes. RGB / HDMap are always per-camera. Captions come
+# Source filename suffixes. RGB / HDMap are always per-camera; static-recon
+# renders are an optional third per-camera media type. Captions come
 # in two flavours: PAI-NuRec ships one prompt *per camera*
 # (``<cam>_prompt.txt``); the legacy omni-dreams-scenes layout shipped one
 # prompt *per scene* (``<uuid>.prompt.txt``) fanned out to every camera.
 # A per-camera prompt wins; the scene-level prompt is the fallback.
 _RGB_SUFFIX = "_rgb.mp4"
 _HDMAP_SUFFIX = "_hdmap.mp4"
+_STATIC_RECON_SUFFIX = "_static_recon.mp4"
 _PROMPT_PER_CAMERA_SUFFIX = "_prompt.txt"
 _PROMPT_SCENE_SUFFIX = ".prompt.txt"
 
@@ -218,6 +223,7 @@ _PROMPT_SCENE_SUFFIX = ".prompt.txt"
 DEFAULT_INCLUDE_GLOBS = (
     f"*{_RGB_SUFFIX}",
     f"*{_HDMAP_SUFFIX}",
+    f"*{_STATIC_RECON_SUFFIX}",
     f"*{_PROMPT_PER_CAMERA_SUFFIX}",
     f"*{_PROMPT_SCENE_SUFFIX}",
 )
@@ -304,6 +310,7 @@ def fanout_scene_layout(staging_root: Path, data_dir: Path) -> tuple[int, set[st
 
         rgb: dict[str, Path] = {}
         hdmap: dict[str, Path] = {}
+        static_recon: dict[str, Path] = {}
         per_camera_prompt: dict[str, Path] = {}
         for src in scene_dir.iterdir():
             name = src.name
@@ -312,6 +319,8 @@ def fanout_scene_layout(staging_root: Path, data_dir: Path) -> tuple[int, set[st
                 rgb[tag[: -len(_RGB_SUFFIX)]] = src
             elif tag.endswith(_HDMAP_SUFFIX):
                 hdmap[tag[: -len(_HDMAP_SUFFIX)]] = src
+            elif tag.endswith(_STATIC_RECON_SUFFIX):
+                static_recon[tag[: -len(_STATIC_RECON_SUFFIX)]] = src
             elif tag.endswith(_PROMPT_PER_CAMERA_SUFFIX):
                 # Excludes the scene-level "prompt.txt" (no leading "_").
                 per_camera_prompt[tag[: -len(_PROMPT_PER_CAMERA_SUFFIX)]] = src
@@ -322,11 +331,15 @@ def fanout_scene_layout(staging_root: Path, data_dir: Path) -> tuple[int, set[st
             info(f"  warning: scene {uuid} missing prompt.txt; skipping")
             continue
 
-        for cam in sorted(set(rgb) | set(hdmap)):
+        for cam in sorted(set(rgb) | set(hdmap) | set(static_recon)):
             if cam in rgb:
                 _symlink(rgb[cam].resolve(), data_dir / "video" / cam / f"{uuid}.mp4")
             if cam in hdmap:
                 _symlink(hdmap[cam].resolve(), data_dir / "hdmap" / cam / f"{uuid}.mp4")
+            if cam in static_recon:
+                _symlink(
+                    static_recon[cam].resolve(), data_dir / "static_recon" / cam / f"{uuid}.mp4"
+                )
             prompt_src = per_camera_prompt.get(cam)
             if prompt_src is None and scene_prompt.is_file():
                 prompt_src = scene_prompt
@@ -359,7 +372,7 @@ def stage_1_hf_dataset(
         if dry_run:
             info(
                 f"  (dry-run) would fan {local_source} out into "
-                f"{data_dir}/{{video,hdmap,caption}}/<cam>/<uuid>.<ext>"
+                f"{data_dir}/{{video,hdmap,static_recon,caption}}/<cam>/<uuid>.<ext>"
             )
             return
         if not local_source.is_dir():
@@ -380,7 +393,7 @@ def stage_1_hf_dataset(
         )
         info(
             f"  (dry-run) would fan files out into "
-            f"{data_dir}/{{video,hdmap,caption}}/<cam>/<uuid>.<ext>"
+            f"{data_dir}/{{video,hdmap,static_recon,caption}}/<cam>/<uuid>.<ext>"
         )
         return
 

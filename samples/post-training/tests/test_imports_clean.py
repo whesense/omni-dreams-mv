@@ -54,10 +54,8 @@ def _flatten_to_yaml(obj: object) -> str:
         return yaml.safe_dump(obj, default_flow_style=False)
 
 
-def test_exp_pai_nurec_sv_hdmap_no_redaction_targets() -> None:
-    from configs.exp_pai_nurec_sv_hdmap import exp_pai_nurec_sv_hdmap
-
-    text = _flatten_to_yaml(exp_pai_nurec_sv_hdmap)
+def _assert_no_redaction_targets(experiment: object) -> None:
+    text = _flatten_to_yaml(experiment)
     matches = REDACTION_RE.findall(text)
     assert not matches, (
         f"Redaction-target strings found in resolved experiment config: {matches}. "
@@ -65,6 +63,18 @@ def test_exp_pai_nurec_sv_hdmap_no_redaction_targets() -> None:
         f"imaginaire4/projects/cosmos/sil/causal_multiview.toml and re-vendor. "
         f"If it came from this sample's own override, redact it here."
     )
+
+
+def test_exp_pai_nurec_sv_hdmap_no_redaction_targets() -> None:
+    from configs.exp_pai_nurec_sv_hdmap import exp_pai_nurec_sv_hdmap
+
+    _assert_no_redaction_targets(exp_pai_nurec_sv_hdmap)
+
+
+def test_exp_pai_nurec_sv_hdmap_static_recon_no_redaction_targets() -> None:
+    from configs.exp_pai_nurec_sv_hdmap_static_recon import exp_pai_nurec_sv_hdmap_static_recon
+
+    _assert_no_redaction_targets(exp_pai_nurec_sv_hdmap_static_recon)
 
 
 @pytest.mark.parametrize(

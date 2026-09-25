@@ -3,15 +3,16 @@
 
 """Local (non-webdataset, non-S3) multiview video dataset.
 
-Reads RGB clips, optional HD-map control clips, and pre-extracted text
-captions from a local directory tree. Emits the same per-sample dict as
+Reads RGB clips, optional HD-map and static-recon control clips, and
+pre-extracted text captions from a local directory tree. Emits the same per-sample dict as
 ``ExtractFramesAndCaptions`` so downstream code (conditioner, model,
 collate, training loop) works unchanged.
 
 Expected layout under ``data_root``:
 
     <data_root>/<video_subdir>/<camera_key>/<clip_id>.mp4
-    <data_root>/<hdmap_subdir>/<camera_key>/<clip_id>.mp4   (optional)
+    <data_root>/<hdmap_subdir>/<camera_key>/<clip_id>.mp4          (optional)
+    <data_root>/<static_recon_subdir>/<camera_key>/<clip_id>.mp4   (optional)
     <data_root>/<caption_subdir>/<camera_key>/<clip_id>.txt
 """
 
@@ -59,12 +60,14 @@ class LocalMultiviewVideoDataset(Dataset):
         is_train: bool,
         camera_view_mapping: dict[str, int],
         camera_control_key_mapping: Optional[dict[str, str]] = None,
+        camera_static_recon_key_mapping: Optional[dict[str, str]] = None,
         add_view_prefix_to_caption: bool = False,
         camera_prefix_mapping: Optional[dict[str, str]] = None,
         single_caption_camera_name: Optional[str] = None,
         window_random_frame_offset_range: Optional[tuple[int, int]] = None,
         video_subdir: str = "video",
         hdmap_subdir: str = "hdmap",
+        static_recon_subdir: str = "static_recon",
         caption_subdir: str = "caption",
         val_holdout_frac: float = 0.05,
         repeat_factor: int = 1,
@@ -81,12 +84,16 @@ class LocalMultiviewVideoDataset(Dataset):
         self.camera_control_key_mapping = (
             dict(camera_control_key_mapping) if camera_control_key_mapping is not None else None
         )
+        self.camera_static_recon_key_mapping = (
+            dict(camera_static_recon_key_mapping) if camera_static_recon_key_mapping is not None else None
+        )
         self.add_view_prefix_to_caption = add_view_prefix_to_caption
         self.camera_prefix_mapping = camera_prefix_mapping
         self.single_caption_camera_name = single_caption_camera_name
         self.window_random_frame_offset_range = window_random_frame_offset_range
         self.video_subdir = video_subdir
         self.hdmap_subdir = hdmap_subdir
+        self.static_recon_subdir = static_recon_subdir
         self.caption_subdir = caption_subdir
 
         if self.add_view_prefix_to_caption and self.camera_prefix_mapping is None:
@@ -132,6 +139,9 @@ class LocalMultiviewVideoDataset(Dataset):
             if self.camera_control_key_mapping is not None:
                 hdmap_ids = _list_clip_ids(os.path.join(self.data_root, self.hdmap_subdir, cam), ".mp4")
                 ids &= hdmap_ids
+            if self.camera_static_recon_key_mapping is not None:
+                static_recon_ids = _list_clip_ids(os.path.join(self.data_root, self.static_recon_subdir, cam), ".mp4")
+                ids &= static_recon_ids
             per_camera_ids.append(ids)
         common = set.intersection(*per_camera_ids) if per_camera_ids else set()
         return sorted(common)
@@ -166,6 +176,7 @@ class LocalMultiviewVideoDataset(Dataset):
         captions: list[str] = []
         multiview_frames: list[torch.Tensor] = []
         multiview_control: list[torch.Tensor] = []
+        multiview_static_recon: list[torch.Tensor] = []
         view_indices: list[int] = []
         view_indices_selection: list[int] = []
         camera_keys_selection: list[str] = []
@@ -228,6 +239,14 @@ class LocalMultiviewVideoDataset(Dataset):
                 if len(control_frames) != self.num_video_frames:
                     raise RuntimeError(f"clip {clip_id} cam {camera}: hdmap returned {len(control_frames)} frames")
                 multiview_control.append(control_frames)
+            if self.camera_static_recon_key_mapping is not None:
+                static_recon_path = self._video_path(self.static_recon_subdir, camera, clip_id)
+                static_recon_frames, _, _ = self._decode_window(static_recon_path, frame_indices)
+                if len(static_recon_frames) != self.num_video_frames:
+                    raise RuntimeError(
+                        f"clip {clip_id} cam {camera}: static_recon returned {len(static_recon_frames)} frames"
+                    )
+                multiview_static_recon.append(static_recon_frames)
 
             view_indices.extend([self.camera_view_mapping[camera]] * self.num_video_frames)
             view_indices_selection.append(self.camera_view_mapping[camera])
@@ -268,6 +287,10 @@ class LocalMultiviewVideoDataset(Dataset):
         }
         if self.camera_control_key_mapping is not None:
             sample["control_input_hdmap_bbox"] = rearrange(torch.cat(multiview_control, dim=0), "t c h w -> c t h w")
+        if self.camera_static_recon_key_mapping is not None:
+            sample["control_input_static_recon"] = rearrange(
+                torch.cat(multiview_static_recon, dim=0), "t c h w -> c t h w"
+            )
         return sample
 
 
@@ -327,6 +350,7 @@ def get_local_multiview_video_loader(
         is_train=is_train,
         camera_view_mapping=augmentation_config.camera_view_mapping,
         camera_control_key_mapping=augmentation_config.camera_control_key_mapping,
+        camera_static_recon_key_mapping=augmentation_config.camera_static_recon_key_mapping,
         add_view_prefix_to_caption=augmentation_config.add_view_prefix_to_caption,
         camera_prefix_mapping=augmentation_config.camera_prefix_mapping,
         single_caption_camera_name=augmentation_config.single_caption_camera_name,

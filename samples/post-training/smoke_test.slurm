@@ -15,7 +15,7 @@
 #
 # Usage (from the repo root):
 #   sbatch -A <account> -p <partition> \
-#     --export=ALL,EXPERIMENT=<1|2|3> samples/post-training/smoke_test.slurm
+#     --export=ALL,EXPERIMENT=<1|2|3|4> samples/post-training/smoke_test.slurm
 
 set -euo pipefail
 

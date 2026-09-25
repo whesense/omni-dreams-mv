@@ -18,6 +18,11 @@ from omnidreams._src.omnidreams.models.joint_causal_cosmos_model import (
 
 NUM_CONDITIONAL_FRAMES_KEY: str = "num_conditional_frames"
 
+# Marks a hint tensor that has already been VAE-encoded / pixel-shuffled in place, so a
+# second pass over the same batch skips it. Value ranges cannot tell the two apart: a
+# normalized raw frame and an encoded latent both fall inside [-1, 1].
+HINT_PROCESSED_KEY_FMT: str = "{hint_key}_is_hint_encoded"
+
 
 @attrs.define(slots=False)
 class CausalJointCosmosModelHdmapConfig(CausalJointCosmosModelConfig):
@@ -53,22 +58,21 @@ class CausalJointCosmosModelHdmap(CausalJointCosmosModel):
         for hint_key in self.preset_hint_keys:
             assert hint_key in data_batch, f"preset hint key {hint_key} not in data_batch"
 
+            processed_key = HINT_PROCESSED_KEY_FMT.format(hint_key=hint_key)
+            if data_batch.get(processed_key, False):
+                continue
+
             hint_value = data_batch[hint_key]
             if self.hdmap_process_method == "vae_encoding":
-                # ! xuanchir: during inference, we double process the hint value; need to check this again
-                if torch.is_floating_point(hint_value) and not (
-                    torch.all((hint_value >= -1.0001) & (hint_value <= 1.0001))
-                ):
-                    warning_msg = f"Hint value {hint_key} is not in the range [-1, 1]. get data range [{hint_value.min()}, {hint_value.max()}]"
-                    log.warning(warning_msg)
-                else:
-                    control_input = self.process_hint_value(data_batch, hint_key)
-                    data_batch[hint_key] = self.encode(control_input).contiguous().to(**self.tensor_kwargs)
+                control_input = self.process_hint_value(data_batch, hint_key)
+                data_batch[hint_key] = self.encode(control_input).contiguous().to(**self.tensor_kwargs)
+                data_batch[processed_key] = True
 
             elif self.hdmap_process_method == "pixel_shuffle":
                 if hint_value.shape[1] != 3:
                     warning_msg = f"Hint value {hint_key} is shape {hint_value.shape}, no need to pixel shuffle again"
                     log.warning(warning_msg)
+                    data_batch[processed_key] = True
                 else:
                     control_input = self.process_hint_value(data_batch, hint_key)
                     if self.hdmap_selection_mode == "first_frame":
@@ -85,6 +89,7 @@ class CausalJointCosmosModelHdmap(CausalJointCosmosModel):
                         control_input, "b c t (h h8) (w w8) -> b (c h8 w8) t h w", h8=8, w8=8
                     )
                     data_batch[hint_key] = control_input_down.contiguous().to(**self.tensor_kwargs)
+                    data_batch[processed_key] = True
             else:
                 raise ValueError(f"Invalid hdmap process method: {self.hdmap_process_method}")
 
@@ -126,6 +131,12 @@ class CausalJointCosmosModelHdmap(CausalJointCosmosModel):
         else:
             num_conditional_frames = 1
 
+        # Must run before the conditioner below: this VAE-encodes preset_hint_keys in place,
+        # collapsing their raw per-frame length (e.g. 93) to the latent frame count. Built
+        # the other way round, the conditioner captures the raw tensors and the context
+        # parallel split then fails on a frame count that does not divide cp_size.
+        _, x0, _ = self.get_data_and_condition(data_batch_with_latent_view_indices)
+
         if is_negative_prompt:
             condition, uncondition = self.conditioner.get_condition_with_negative_prompt(
                 data_batch_with_latent_view_indices
@@ -136,8 +147,6 @@ class CausalJointCosmosModelHdmap(CausalJointCosmosModel):
         is_image_batch = self.is_image_batch(data_batch_with_latent_view_indices)
         condition = condition.edit_data_type(DataType.IMAGE if is_image_batch else DataType.VIDEO)
         uncondition = uncondition.edit_data_type(DataType.IMAGE if is_image_batch else DataType.VIDEO)
-
-        _, x0, _ = self.get_data_and_condition(data_batch_with_latent_view_indices)
 
         # Compute state_t dynamically based on num_video_frames_per_view
         state_t = int(
@@ -175,9 +184,12 @@ class CausalJointCosmosModelHdmap(CausalJointCosmosModel):
             condition_locations=["first_random_n"],
             num_conditional_frames_per_view=num_conditional_frames,
         )
-        _, condition, _, _ = self.broadcast_split_for_model_parallelsim(x0, condition, None, None)
+        # split=False: see get_velocity_fn_from_batch in joint_causal_cosmos_model.py — the
+        # sampling loop keeps x full-length across CP ranks, so the hint tensors carried by
+        # the condition must stay full-length too.
+        _, condition, _, _ = self.broadcast_split_for_model_parallelsim(x0, condition, None, None, split=False)
         if guidance != 1.0:
-            _, uncondition, _, _ = self.broadcast_split_for_model_parallelsim(x0, uncondition, None, None)
+            _, uncondition, _, _ = self.broadcast_split_for_model_parallelsim(x0, uncondition, None, None, split=False)
 
         # For inference, check if parallel_state is initialized
         if parallel_state.is_initialized():
@@ -220,10 +232,10 @@ class CausalJointCosmosModelHdmap(CausalJointCosmosModel):
                     )
                 if hasattr(condition, "view_indices_B_T") and condition.view_indices_B_T is not None:
                     new_condition_dict["view_indices_B_T"] = condition.view_indices_B_T[:, start_frame:end_frame]
-                if hasattr(condition, "control_input_hdmap_bbox") and condition.control_input_hdmap_bbox is not None:
-                    new_condition_dict["control_input_hdmap_bbox"] = condition.control_input_hdmap_bbox[
-                        :, :, start_frame:end_frame, :, :
-                    ]
+                for hint_key in self.preset_hint_keys:
+                    hint_value = getattr(condition, hint_key, None)
+                    if hint_value is not None:
+                        new_condition_dict[hint_key] = hint_value[:, :, start_frame:end_frame, :, :]
                 new_condition = type(condition)(**new_condition_dict)
 
                 # Slice uncondition tensors along T dimension (if needed for CFG)
@@ -238,13 +250,10 @@ class CausalJointCosmosModelHdmap(CausalJointCosmosModel):
                         new_uncondition_dict["view_indices_B_T"] = uncondition.view_indices_B_T[
                             :, start_frame:end_frame
                         ]
-                    if (
-                        hasattr(uncondition, "control_input_hdmap_bbox")
-                        and uncondition.control_input_hdmap_bbox is not None
-                    ):
-                        new_uncondition_dict["control_input_hdmap_bbox"] = uncondition.control_input_hdmap_bbox[
-                            :, :, start_frame:end_frame, :, :
-                        ]
+                    for hint_key in self.preset_hint_keys:
+                        hint_value = getattr(uncondition, hint_key, None)
+                        if hint_value is not None:
+                            new_uncondition_dict[hint_key] = hint_value[:, :, start_frame:end_frame, :, :]
                     new_uncondition = type(uncondition)(**new_uncondition_dict)
 
             cond_v = self.denoise(
