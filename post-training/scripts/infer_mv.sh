@@ -16,6 +16,7 @@ case "$STAGE" in
   1c_sv1)    EXP="mv_1c_sv_crossview_mixcond_cosmos2_2B_3frontal" ;;
   1c_sv1_lrA) EXP="mv_1c_sv_crossview_mixcond_cvlr1e-4_cosmos2_2B_3frontal" ;;
   1c_sv1_lrB) EXP="mv_1c_sv_crossview_mixcond_cvlr3e-4_cosmos2_2B_3frontal" ;;
+  1c_static) EXP="mv_1c_static_cosmos2_2B_3frontal" ;;
   1c_153f)   EXP="mv_1c_hdmap_teacher_cosmos2_2B_3frontal_153f" ;;
   1c_189f)   EXP="mv_1c_hdmap_teacher_cosmos2_2B_3frontal_189f" ;;
   2a_a)      EXP="mv_2a_causal_df_chunk2_cosmos2_2B_3frontal" ;;
@@ -25,7 +26,7 @@ case "$STAGE" in
   l0_long)   EXP="mv_l0_sf_dmd_chunk2_hdmap_3frontal_longteacher";  CONFIG="$SF_CONFIG" ;;
   *)
     echo "Unknown stage '$STAGE'. Choose one of:" >&2
-    echo "  1a | 1b | 1c_93f | 1c_153f | 1c_189f | 1c_t | 1c_td | 1c_sv1 | 1c_sv1_lrA | 1c_sv1_lrB | 2a_a | 2a_b | l0_short | l0_long_153f | l0_long" >&2
+    echo "  1a | 1b | 1c_93f | 1c_153f | 1c_189f | 1c_t | 1c_td | 1c_sv1 | 1c_sv1_lrA | 1c_sv1_lrB | 1c_static | 2a_a | 2a_b | l0_short | l0_long_153f | l0_long" >&2
     exit 1
     ;;
 esac
@@ -34,10 +35,12 @@ esac
 REPO="$BASE/omni-dreams-mv"
 POSTTRAIN="$REPO/post-training"
 JOB_SUFFIX="${JOB_SUFFIX:-}"
-ITER="${ITER:-iter_000001000}"
+ITER="${ITER:-iter_000004500}"
 CKPT="${CKPT:-$REPO/outputs/cosmos_v2_causal_av/omnidreams_mv/${EXP}${JOB_SUFFIX}/checkpoints/$ITER/model}"
 CONFIG="${CONFIG:-omnidreams/_src/omnidreams/configs/causal_cosmos2_multiview/config.py}"
-DATA_ROOT="${DATA_ROOT:-/home/jovyan/datasets/autonomous_vision/omnidreams_mv/av2/val}"
+# 1c_static trains on the MV clips aligned to the static renders
+if [ "$STAGE" = "1c_static" ]; then DEFAULT_DATA_ROOT="/home/jovyan/datasets/autonomous_vision/omnidreams_mv/av2_static/val"; else DEFAULT_DATA_ROOT="/home/jovyan/datasets/autonomous_vision/omnidreams_mv/av2/val"; fi
+DATA_ROOT="${DATA_ROOT:-$DEFAULT_DATA_ROOT}"
 # DATA_ROOT="/home/jovyan/users/glazkov/omni-dreams-mv/data1/val"
 WRAP="$POSTTRAIN/scripts/triton_per_rank_wrap.sh"
 

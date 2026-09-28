@@ -35,6 +35,7 @@ case "$STAGE" in
   1c_sv1)    EXP="mv_1c_sv_crossview_mixcond_cosmos2_2B_3frontal" ;;
   1c_sv1_lrA) EXP="mv_1c_sv_crossview_mixcond_cvlr1e-4_cosmos2_2B_3frontal" ;;
   1c_sv1_lrB) EXP="mv_1c_sv_crossview_mixcond_cvlr3e-4_cosmos2_2B_3frontal" ;;
+  1c_static) EXP="mv_1c_static_cosmos2_2B_3frontal" ;;
   1c_153f)   EXP="mv_1c_hdmap_teacher_cosmos2_2B_3frontal_153f" ;;
   1c_189f)   EXP="mv_1c_hdmap_teacher_cosmos2_2B_3frontal_189f" ;;
   2a_a)      EXP="mv_2a_causal_df_chunk2_cosmos2_2B_3frontal" ;;
@@ -44,13 +45,15 @@ case "$STAGE" in
   l0_long)   EXP="mv_l0_sf_dmd_chunk2_hdmap_3frontal_longteacher";  CONFIG="$SF_CONFIG" ;;
   *)
     echo "Unknown stage '$STAGE'. Choose one of:" >&2
-    echo "  1a | 1b | 1c_93f | 1c_153f | 1c_189f | 1c_t | 1c_td | 1c_sv1 | 1c_sv1_lrA | 1c_sv1_lrB | 2a_a | 2a_b | l0_short | l0_long_153f | l0_long" >&2
+    echo "  1a | 1b | 1c_93f | 1c_153f | 1c_189f | 1c_t | 1c_td | 1c_sv1 | 1c_sv1_lrA | 1c_sv1_lrB | 1c_static | 2a_a | 2a_b | l0_short | l0_long_153f | l0_long" >&2
     exit 1
     ;;
 esac
 
 # ------------------------------- knobs ---------------------------------------
-DATA_ROOT="${DATA_ROOT:-/home/jovyan/datasets/autonomous_vision/omnidreams_mv/av2}"
+# 1c_static trains on the MV clips aligned to the static renders
+if [ "$STAGE" = "1c_static" ]; then DEFAULT_DATA_ROOT="/home/jovyan/datasets/autonomous_vision/omnidreams_mv/av2_static"; else DEFAULT_DATA_ROOT="/home/jovyan/datasets/autonomous_vision/omnidreams_mv/av2"; fi
+DATA_ROOT="${DATA_ROOT:-$DEFAULT_DATA_ROOT}"
 MASTER_PORT="${MASTER_PORT:-12347}"
 
 
@@ -95,6 +98,8 @@ export MV_CKPT_STAGE_1C_189F="${MV_CKPT_STAGE_1C_189F:-}"
 export MV_CKPT_STAGE_2A_PHASEA="${MV_CKPT_STAGE_2A_PHASEA:-}"
 export MV_CKPT_STAGE_2A_PHASEB="${MV_CKPT_STAGE_2A_PHASEB:-}"
 export MV_CKPT_STAGE_L0A="${MV_CKPT_STAGE_L0A:-}"
+# SV teacher fine-tuned with the static-recon hint (checkpoint dir iter_XXXXXXXXX)
+export MV_CKPT_SV_STATIC="${MV_CKPT_SV_STATIC:-/home/jovyan/users/shirokov/omni-dreams-cache/imaginaire4-output/cosmos_v2_causal_av/omnidreams/argo_front_10fps_static_recon_teacher_exp3/checkpoints/iter_000010000}"
 
 case "$STAGE" in
   1a)              NEED=() ;;
@@ -106,6 +111,7 @@ case "$STAGE" in
   l0_short)        NEED=(MV_CKPT_STAGE_2A_PHASEB MV_CKPT_STAGE_1C_93F) ;;
   l0_long_153f)    NEED=(MV_CKPT_STAGE_L0A MV_CKPT_STAGE_1C_153F) ;;
   l0_long)         NEED=(MV_CKPT_STAGE_L0A MV_CKPT_STAGE_1C_189F) ;;
+  1c_static)    NEED=(MV_CKPT_SV_STATIC) ;;
 esac
 for v in ${NEED[@]+"${NEED[@]}"}; do
   [ -n "${!v:-}" ] || { echo "$v is not set: stage $STAGE resumes from it" >&2; exit 1; }

@@ -2,5 +2,5 @@
 /outputs/
 docs/
 debug/
-run_job.py
+run_job*
 .DS_Store

@@ -20,6 +20,7 @@ from omnidreams._src.omnidreams.models.joint_causal_cosmos_mv_model import (
 
 NUM_CONDITIONAL_FRAMES_KEY: str = "num_conditional_frames"
 DEBUG = False
+HINT_PROCESSED_KEY_FMT: str = "{hint_key}_is_hint_encoded"
 
 
 @attrs.define(slots=False)
@@ -56,45 +57,44 @@ class CausalJointCosmosMVModelHdmap(CausalJointCosmosMVModel):
         for hint_key in self.preset_hint_keys:
             assert hint_key in data_batch, f"preset hint key {hint_key} not in data_batch"
 
+            processed_key = HINT_PROCESSED_KEY_FMT.format(hint_key=hint_key)
+            if data_batch.get(processed_key, False):
+                continue
+
             hint_value = data_batch[hint_key]
             if self.hdmap_process_method == "vae_encoding":
-                # ! xuanchir: during inference, we double process the hint value; need to check this again
-                if torch.is_floating_point(hint_value) and not (
-                    torch.all((hint_value >= -1.0001) & (hint_value <= 1.0001))
-                ):
-                    warning_msg = f"Hint value {hint_key} is not in the range [-1, 1]. get data range [{hint_value.min()}, {hint_value.max()}]"
-                    log.warning(warning_msg)
-                else:
-                    control_input = self.process_hint_value(data_batch, hint_key)
+                control_input = self.process_hint_value(data_batch, hint_key)
 
-                    if DEBUG:
-                        import torchvision
+                if DEBUG:
+                    import torchvision
 
-                        rank = distributed.get_rank()
-                        b, c, t, h, w = control_input.shape
-                        # torchvision expects T,C,H,W for a video
-                        for i in range(b):
-                            save_path = (
-                                f"control_input_b{i}_rank{rank}.mp4" if b > 1 else f"control_input_rank{rank}.mp4"
-                            )
-                            # Clamp and denorm for saving
-                            video = control_input[i].detach().cpu().clamp(-1, 1)
-                            # Convert from [-1,1] to [0,1] for saving
-                            video = (video + 1) / 2
-                            # Rearrange to (T, C, H, W)
-                            video_thwc = video.permute(1, 2, 3, 0)
-                            torchvision.io.write_video(
-                                save_path,
-                                (video_thwc * 255).to(torch.uint8),
-                                fps=10,
-                            )
-                            log.info(f"Saved control_input to {save_path}")
-                    data_batch[hint_key] = self.encode(control_input).contiguous().to(**self.tensor_kwargs)
+                    rank = distributed.get_rank()
+                    b, c, t, h, w = control_input.shape
+                    # torchvision expects T,C,H,W for a video
+                    for i in range(b):
+                        save_path = (
+                            f"control_input_b{i}_rank{rank}.mp4" if b > 1 else f"control_input_rank{rank}.mp4"
+                        )
+                        # Clamp and denorm for saving
+                        video = control_input[i].detach().cpu().clamp(-1, 1)
+                        # Convert from [-1,1] to [0,1] for saving
+                        video = (video + 1) / 2
+                        # Rearrange to (T, C, H, W)
+                        video_thwc = video.permute(1, 2, 3, 0)
+                        torchvision.io.write_video(
+                            save_path,
+                            (video_thwc * 255).to(torch.uint8),
+                            fps=10,
+                        )
+                        log.info(f"Saved control_input to {save_path}")
+                data_batch[hint_key] = self.encode(control_input).contiguous().to(**self.tensor_kwargs)
+                data_batch[processed_key] = True
 
             elif self.hdmap_process_method == "pixel_shuffle":
                 if hint_value.shape[1] != 3:
                     warning_msg = f"Hint value {hint_key} is shape {hint_value.shape}, no need to pixel shuffle again"
                     log.warning(warning_msg)
+                    data_batch[processed_key] = True
                 else:
                     control_input = self.process_hint_value(data_batch, hint_key)
                     # control_input has shape B,C,(V*T),H,W
@@ -128,6 +128,7 @@ class CausalJointCosmosMVModelHdmap(CausalJointCosmosMVModel):
                     control_input_final = rearrange(control_input_down, "B C V T H W -> B C (V T) H W")
 
                     data_batch[hint_key] = control_input_final.contiguous().to(**self.tensor_kwargs)
+                    data_batch[processed_key] = True
             else:
                 raise ValueError(f"Invalid hdmap process method: {self.hdmap_process_method}")
 
@@ -148,6 +149,10 @@ class CausalJointCosmosMVModelHdmap(CausalJointCosmosMVModel):
         else:
             num_conditional_frames = 1
 
+        # Must run before the conditioner below: this VAE-encodes preset_hint_keys in place.
+        # Built the other way round, the conditioner captures the raw per-frame hints.
+        _, x0, _ = self.get_data_and_condition(data_batch_with_latent_view_indices)
+
         if is_negative_prompt:
             condition, uncondition = self.conditioner.get_condition_with_negative_prompt(
                 data_batch_with_latent_view_indices
@@ -158,8 +163,6 @@ class CausalJointCosmosMVModelHdmap(CausalJointCosmosMVModel):
         is_image_batch = self.is_image_batch(data_batch_with_latent_view_indices)
         condition = condition.edit_data_type(DataType.IMAGE if is_image_batch else DataType.VIDEO)
         uncondition = uncondition.edit_data_type(DataType.IMAGE if is_image_batch else DataType.VIDEO)
-
-        _, x0, _ = self.get_data_and_condition(data_batch_with_latent_view_indices)
 
         # Override condition with inference mode; num_conditional_frames used here
         condition = condition.set_video_condition(
@@ -255,16 +258,18 @@ class CausalJointCosmosMVModelHdmap(CausalJointCosmosMVModel):
                         un_mask_unfold = _unfold(uncondition.condition_video_input_mask_B_C_T_H_W)
                         sliced_un_mask = un_mask_unfold[:, :, :, start_frame:end_frame, :, :]
                         new_uncondition_dict["condition_video_input_mask_B_C_T_H_W"] = _fold(sliced_un_mask)
-            if hasattr(condition, "control_input_hdmap_bbox") and condition.control_input_hdmap_bbox is not None:
-                control_input_hdmap_bbox_unfold = _unfold(condition.control_input_hdmap_bbox)
-                if control_input_hdmap_bbox_unfold.shape[3] != noise_unfold.shape[3]:
-                    new_condition_dict["control_input_hdmap_bbox"] = _fold(
-                        control_input_hdmap_bbox_unfold[:, :, :, start_frame:end_frame, :, :]
-                    )
-                    if guidance != 1.0:
-                        new_uncondition_dict["control_input_hdmap_bbox"] = _fold(
-                            control_input_hdmap_bbox_unfold[:, :, :, start_frame:end_frame, :, :]
-                        )
+            # Each hint is sliced from its own condition: a hint with dropout (static_recon) is
+            # zeroed in the uncondition, so it cannot be copied over from the condition.
+            for hint_key in self.preset_hint_keys:
+                for cond, cond_dict in ((condition, new_condition_dict), (uncondition, new_uncondition_dict)):
+                    if cond is uncondition and guidance == 1.0:
+                        continue
+                    hint_value = getattr(cond, hint_key, None)
+                    if hint_value is None:
+                        continue
+                    hint_unfold = _unfold(hint_value)
+                    if hint_unfold.shape[3] != noise_unfold.shape[3]:
+                        cond_dict[hint_key] = _fold(hint_unfold[:, :, :, start_frame:end_frame, :, :])
 
             if hasattr(condition, "view_indices_B_T") and condition.view_indices_B_T is not None:
                 view_indices_unfold = rearrange(condition.view_indices_B_T, "B (V T) -> B V T", V=n_views)

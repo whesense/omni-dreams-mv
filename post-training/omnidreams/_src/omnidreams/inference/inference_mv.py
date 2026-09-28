@@ -535,14 +535,17 @@ class I2VInference:
                 data_batch["video"] = data_batch["video"] / 127.5 - 1.0
             data_batch["video"] = torch.clamp(data_batch["video"], -1, 1)
 
-        # Preprocess hdmap condition if present
-        if "control_input_hdmap_bbox" in data_batch:
-            log.info("Preprocess hdmap condition", rank0_only=True)
-            data_batch["control_input_hdmap_bbox"] = data_batch["control_input_hdmap_bbox"].float()
+        # Preprocess hint conditions if present (hdmap, static-recon): the model VAE-encodes a hint only if it arrives
+        # normalized; a uint8 hint left as is becomes a 0..255 float in to_with_skip_tensor below.
+        for hint_key in ("control_input_hdmap_bbox", "control_input_static_recon"):
+            if hint_key not in data_batch:
+                continue
+            log.info(f"Preprocess {hint_key} condition", rank0_only=True)
+            data_batch[hint_key] = data_batch[hint_key].float()
             # Normalize if not already preprocessed
             if not data_batch.get(IS_PREPROCESSED_KEY, False):
-                data_batch["control_input_hdmap_bbox"] = data_batch["control_input_hdmap_bbox"] / 127.5 - 1.0
-            data_batch["control_input_hdmap_bbox"] = torch.clamp(data_batch["control_input_hdmap_bbox"], -1, 1)
+                data_batch[hint_key] = data_batch[hint_key] / 127.5 - 1.0
+            data_batch[hint_key] = torch.clamp(data_batch[hint_key], -1, 1)
 
         data_batch[IS_PREPROCESSED_KEY] = True
 
@@ -570,8 +573,9 @@ class I2VInference:
         # Compute text embeddings online using cosmos_reason
         self.inplace_compute_text_embeddings_online(data_batch)
 
-        # Store hdmap for visualization before model processing
+        # Store the hints for visualization before the model encodes them
         control_input_hdmap_bbox_viz = data_batch.get("control_input_hdmap_bbox")
+        control_input_static_recon_viz = data_batch.get("control_input_static_recon")
 
         raw_data, x0, condition = self.model.get_data_and_condition(data_batch)
 
@@ -604,7 +608,9 @@ class I2VInference:
                 base_fp_wo_ext = os.path.join(output_path, f"_Sample_Iter{self.generate_cnt:03d}.mp4")
             self.generate_cnt += 1
             to_show = [video.float().cpu(), raw_data.float().cpu()]
-            # Include hdmap in visualization if present
+            # Stack order, top to bottom: hdmap, static-recon, generated, ground truth
+            if control_input_static_recon_viz is not None:
+                to_show.insert(0, control_input_static_recon_viz.float().cpu())
             if control_input_hdmap_bbox_viz is not None:
                 to_show.insert(0, control_input_hdmap_bbox_viz.float().cpu())
             if self.context_parallel_size > 1:

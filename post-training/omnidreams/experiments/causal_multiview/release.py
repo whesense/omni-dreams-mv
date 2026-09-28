@@ -15,6 +15,10 @@ from omnidreams._src.omnidreams.callbacks.control_branch_stats import ControlBra
 from omnidreams._src.omnidreams.callbacks.cross_view_stats import CrossViewStats
 from omnidreams._src.omnidreams.callbacks.tensorboard_logger import TensorBoardLogger
 from omnidreams._src.omnidreams.callbacks.val_loss_computation import ValLossComputation
+from omnidreams._src.omnidreams.configs.causal_cosmos2.defaults.dataloader import (
+    AV2_FRONTAL_CAMERAS,
+    DEFAULT_STATIC_RECON_KEY_MAPPING,
+)
 from omnidreams._src.omnidreams.configs.causal_cosmos2_multiview.defaults.net import AV2_3FRONTAL_CAMERA_TO_VIEW_ID
 
 # Cosmos-Predict2.5-2B base (pre-trained, rectified-flow T2V). Registered in
@@ -44,6 +48,8 @@ PATH_STAGE_1A_CHECKPOINT = _stage_checkpoint("MV_CKPT_STAGE_1A")
 PATH_STAGE_1B_CHECKPOINT = _stage_checkpoint("MV_CKPT_STAGE_1B")
 PATH_STAGE_1C_93F_CHECKPOINT = _stage_checkpoint("MV_CKPT_STAGE_1C_93F")
 PATH_STAGE_2A_PHASEA_CHECKPOINT = _stage_checkpoint("MV_CKPT_STAGE_2A_PHASEA")
+# Single-view teacher fine-tuned with the static-recon hint (hdmap + static_recon branches).
+PATH_SV_STATIC_CHECKPOINT = _stage_checkpoint("MV_CKPT_SV_STATIC")
 
 
 # Stage 1a — multi-view adaptation, view-embedding phase
@@ -521,6 +527,147 @@ STAGE_1C_MV_SV_CROSSVIEW_MIXCOND_CVLR_3E4 = _with_cross_view_lr(
 )
 
 
+# Stage 1c-static: MV teacher initialised from the SV teacher that was fine-tuned with the static-recon hint,
+# trained on MV static-recon. Standalone config (not derived from another stage).
+#   - net: per-frame cross-view block with the adjacent-camera map (new, zero-init output projection);
+#     hdmap branch and static_recon branch load from the SV checkpoint by key (additional_patch_embedding,
+#     additional_hint_patch_embeddings.control_input_static_recon), no control gate so both work from step 0.
+#   - static_recon is dropped with p=0.3 by the conditioner (zero latent), hdmap is always on.
+#   - conditional frames as in the SV static-recon teacher: 0 / 1 / 2 latent frames with p = 0.5 / 0.25 / 0.25,
+#     one draw per sample shared by all cameras; use_video_condition keeps the default dropout (0.2) as in SV.
+_STATIC_RECON_3FRONTAL: dict[str, str] = {cam: DEFAULT_STATIC_RECON_KEY_MAPPING[cam] for cam in AV2_FRONTAL_CAMERAS}
+
+STAGE_1C_MV_STATIC: LazyDict = LazyDict(
+    dict(
+        defaults=[
+            {"override /data_train": "video_local_720p_30fps_93frames_3frontal"},
+            {"override /data_val": "video_local_720p_30fps_93frames_3frontal"},
+            {"override /model": "fsdp_hdmap"},
+            {"override /net": "bidirectional_crossview_cosmos_hdmap_3frontal"},
+            {
+                "override /conditioner": "video_prediction_multiview_causal_conditioner_per_view_dropout_hdmap_static_recon"
+            },
+            {"override /ckpt_type": "dcp"},
+            {"override /optimizer": "adamw"},
+            {
+                "override /callbacks": [
+                    "basic",
+                    "wandb",
+                    "cluster_speed",
+                ]
+            },
+            {"override /checkpoint": "s3"},
+            {"override /tokenizer": "wan2pt1_tokenizer_hf"},
+            "_self_",
+        ],
+        job=dict(
+            group="omnidreams_mv",
+            name="mv_1c_static_cosmos2_2B_3frontal",
+            wandb_mode="disabled",
+        ),
+        optimizer=dict(
+            lr=3e-5,
+            weight_decay=1e-3,
+        ),
+        scheduler=dict(
+            f_max=[0.99],
+            f_min=[0.4],
+            warm_up_steps=[100],
+            cycle_lengths=[400_000],
+        ),
+        model=dict(
+            config=dict(
+                # Bidirectional: full-block (num_frame_per_block == state_t).
+                num_frame_per_block=24,
+                max_latent_frames_per_gpu=24,
+                state_t=24,
+                fsdp_shard_size=8,
+                fsdp_fp32_params=False,
+                shift=5,
+                use_dynamic_shift=False,
+                train_time_weight="uniform",
+                split_cp_in_model=False,
+                hdmap_process_method="vae_encoding",
+                hdmap_selection_mode="all",
+                preset_hint_keys=["control_input_hdmap_bbox", "control_input_static_recon"],
+                min_num_conditional_frames_per_view=0,
+                max_num_conditional_frames_per_view=2,
+                conditional_frames_probs={0: 0.5, 1: 0.25, 2: 0.25},
+                view_condition_dropout_max=0,
+                denoise_replace_gt_frames=True,
+                ema=dict(enabled=False),
+                net=dict(
+                    state_t=24,
+                    hint_channels={
+                        "control_input_hdmap_bbox": 16,
+                        "control_input_static_recon": 16,
+                    },
+                    use_control_gate=False,
+                    rope_enable_fps_modulation=False,
+                    rope_h_extrapolation_ratio=3.0,
+                    rope_w_extrapolation_ratio=3.0,
+                    rope_t_extrapolation_ratio=1.0,
+                    timestep_scale=0.001,
+                ),
+                conditioner=dict(
+                    text=dict(
+                        dropout_rate=0.8,
+                        use_empty_string=False,
+                    ),
+                ),
+                text_encoder_class="reason1p1_7B",
+                text_encoder_config=dict(
+                    embedding_concat_strategy="full_concat",
+                    compute_online=True,
+                    ckpt_path="s3://bucket/cosmos_reasoning1/pretrained/Qwen_tokenizer/Qwen/Qwen2.5-VL-7B-Instruct",
+                ),
+            )
+        ),
+        model_parallel=dict(
+            context_parallel_size=8,
+        ),
+        checkpoint=dict(
+            save_iter=1000,
+            save_to_object_store=dict(enabled=False),
+            load_from_object_store=dict(enabled=False),
+            load_path=PATH_SV_STATIC_CHECKPOINT,
+            load_training_state=False,
+            # cross-view attention and view embeddings are new relative to the SV checkpoint
+            strict_resume=False,
+        ),
+        trainer=dict(
+            max_iter=150_000,
+            logging_iter=10,
+            callbacks=dict(
+                grad_clip=dict(clip_norm=0.1),
+                iter_speed=dict(hit_thres=100),
+                tensorboard=L(TensorBoardLogger)(every_n=10),
+                val_loss_computation=L(ValLossComputation)(enabled=True, dump_jsonl=True),
+                cross_view_stats=L(CrossViewStats)(every_n=100, measure_activations=True, dump_jsonl=True),
+            ),
+            run_validation=True,
+            run_validation_on_start=True,
+            validation_iter=1000,
+            max_val_iter=8,
+        ),
+        # Both loaders need the mapping: without it the batch has no control_input_static_recon and
+        # CausalJointCosmosMVModelHdmap asserts on the preset hint key. Clips without static_recon for
+        # every camera are dropped from the dataset.
+        # Data: omnidreams_mv/av2_static (MV clips aligned to the static renders); hdmap from its colored render.
+        dataloader_train=dict(
+            hdmap_subdir="hdmap_random_color",
+            augmentation_config=dict(camera_static_recon_key_mapping=_STATIC_RECON_3FRONTAL),
+        ),
+        dataloader_val=dict(
+            hdmap_subdir="hdmap_random_color",
+            augmentation_config=dict(camera_static_recon_key_mapping=_STATIC_RECON_3FRONTAL),
+        ),
+        upload_reproducible_setup=False,
+    ),
+    flags={"allow_objects": True},
+)
+
+
 # Stage 2a — mid-training for autoregressive generation (causal student-init).
 def _stage_2a_causal(name: str, hdmap: bool, load_path: str) -> LazyDict:
     model_config = dict(
@@ -670,6 +817,7 @@ for _item in [
     STAGE_1C_MV_SV_CROSSVIEW_MIXCOND,
     STAGE_1C_MV_SV_CROSSVIEW_MIXCOND_CVLR_1E4,
     STAGE_1C_MV_SV_CROSSVIEW_MIXCOND_CVLR_3E4,
+    STAGE_1C_MV_STATIC,
     STAGE_1C_MV_HDMAP_93F,
     STAGE_1C_MV_HDMAP_153F,
     STAGE_1C_MV_HDMAP_189F,

@@ -29,6 +29,17 @@ from omnidreams._src.omnidreams.networks.bidirectional_crossview_cosmos import (
     BidirectionalCrossViewCosmosDiT,
 )
 
+# Same key as MinimalV1LVGDiTHdmapConcat: the hdmap branch keeps the legacy module name.
+_LEGACY_HINT_KEY = "control_input_hdmap_bbox"
+
+
+def _zero_init_module(module: nn.Module) -> None:
+    for m in module.modules():
+        if isinstance(m, (nn.Linear, nn.Conv2d, nn.Conv3d)):
+            nn.init.zeros_(m.weight)
+            if m.bias is not None:
+                nn.init.zeros_(m.bias)
+
 
 class BidirectionalCrossViewCosmosDiTHDMapConcat(BidirectionalCrossViewCosmosDiT):
     """Bidirectional multi-view DiT with a concat-based HD-map control branch."""
@@ -39,9 +50,18 @@ class BidirectionalCrossViewCosmosDiTHDMapConcat(BidirectionalCrossViewCosmosDiT
         additional_concat_ch: int = 16,
         additional_init_method: str = "random_init",
         use_control_gate: bool = True,
+        hint_channels: dict[str, int] | None = None,
         **kwargs,
     ) -> None:
         super().__init__(*args, **kwargs)
+
+        # hint_channels is the multi-hint form, e.g.
+        # {"control_input_hdmap_bbox": 16, "control_input_static_recon": 16};
+        # without it the hdmap branch is configured by additional_concat_ch as before.
+        if hint_channels is None:
+            hint_channels = {_LEGACY_HINT_KEY: additional_concat_ch} if additional_concat_ch else {}
+        hint_channels = {k: v for k, v in dict(hint_channels).items() if v}
+        additional_concat_ch = hint_channels.pop(_LEGACY_HINT_KEY, 0)
 
         self.additional_concat_ch = additional_concat_ch
         self.additional_init_method = additional_init_method
@@ -59,24 +79,43 @@ class BidirectionalCrossViewCosmosDiTHDMapConcat(BidirectionalCrossViewCosmosDiT
                 f"additional_init_method must be 'random_init', got {additional_init_method}"
             )
 
+        self.additional_hint_patch_embeddings = nn.ModuleDict(
+            {
+                hint_key: PatchEmbed(
+                    spatial_patch_size=self.patch_spatial,
+                    temporal_patch_size=self.patch_temporal,
+                    in_channels=ch,
+                    out_channels=self.model_channels,
+                )
+                for hint_key, ch in hint_channels.items()
+            }
+        )
+
         # The control branch modules are created after the parent's init_weights()
         # ran, so initialise them explicitly here.
-        if hasattr(self, "additional_concat_ch") and self.additional_concat_ch != 0:
-            self.additional_patch_embedding.init_weights()
-            if self.use_control_gate:
-                torch.nn.init.zeros_(self.control_gate)
+        self._init_hint_branches()
 
     def init_weights(self) -> None:
         super().init_weights()
-        if hasattr(self, "additional_concat_ch") and self.additional_concat_ch != 0:
+        self._init_hint_branches()
+
+    def _init_hint_branches(self) -> None:
+        # The parent's __init__ calls init_weights() before the branches exist.
+        if not hasattr(self, "additional_hint_patch_embeddings"):
+            return
+        if self.additional_concat_ch != 0:
             self.additional_patch_embedding.init_weights()
             if self.use_control_gate:
                 torch.nn.init.zeros_(self.control_gate)
+        for embed in self.additional_hint_patch_embeddings.values():
+            _zero_init_module(embed)
 
     def fully_shard(self, mesh, **fsdp_kwargs):
         super().fully_shard(mesh, **fsdp_kwargs)
         if hasattr(self, "additional_concat_ch") and self.additional_concat_ch != 0:
             fully_shard(self.additional_patch_embedding, mesh=mesh, reshard_after_forward=True, **fsdp_kwargs)
+        for embed in self.additional_hint_patch_embeddings.values():
+            fully_shard(embed, mesh=mesh, reshard_after_forward=True, **fsdp_kwargs)
 
     def forward(
         self,
@@ -89,9 +128,11 @@ class BidirectionalCrossViewCosmosDiTHDMapConcat(BidirectionalCrossViewCosmosDiT
         data_type: DataType | None = DataType.VIDEO,
         view_indices_B_T: torch.Tensor | None = None,
         control_input_hdmap_bbox: Optional[torch.Tensor] = None,
+        control_input_static_recon: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> torch.Tensor:
         del kwargs
+        extra_hints = {"control_input_static_recon": control_input_static_recon}
 
         if data_type == DataType.VIDEO:
             x_B_C_T_H_W = torch.cat([x_B_C_T_H_W, condition_video_input_mask_B_C_T_H_W.type_as(x_B_C_T_H_W)], dim=1)
@@ -138,6 +179,11 @@ class BidirectionalCrossViewCosmosDiTHDMapConcat(BidirectionalCrossViewCosmosDiT
                 x_B_T_H_W_D = x_B_T_H_W_D + self.control_gate * addition_x_B_T_H_W_D
             else:
                 x_B_T_H_W_D = x_B_T_H_W_D + addition_x_B_T_H_W_D
+
+        for hint_key, embed in self.additional_hint_patch_embeddings.items():
+            hint_value = extra_hints.get(hint_key)
+            assert hint_value is not None, f"{hint_key} must be provided since it is a configured hint branch"
+            x_B_T_H_W_D = x_B_T_H_W_D + embed(hint_value)
 
         x_B_V_T_H_W_D = rearrange(x_B_T_H_W_D, "b (v t) h w d -> b v t h w d", v=n_cameras)
         video_size = VideoSize(T=x_B_V_T_H_W_D.shape[2], H=x_B_V_T_H_W_D.shape[3], W=x_B_V_T_H_W_D.shape[4])
